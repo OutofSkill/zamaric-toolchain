@@ -9,85 +9,96 @@ von Container 2 leert den Verlauf.
 main.py startet den Task im lifespan mit start() und beendet ihn mit stop().
 """
 
+# Standardbibliothek
 import asyncio
-import contextlib
-import logging
-import time
 from collections import deque
 from collections.abc import Callable
+import contextlib
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+import logging
+import time
 
-import httpx
+# Pakete
 from fastapi import APIRouter, Depends
+import httpx
 
+# Eigene Dateien
 from config import settings
-from sessions import existing_session
+from sessions import require_session_without_extending
 from storage import USER_AGENT
 
-logger = logging.getLogger("zamaric")
+logger = logging.getLogger("zamaric")  # Logger der Entwicklerseite
 
-router = APIRouter()
+router = APIRouter()  # Routen dieses Moduls
 
-INTERVAL_SECONDS = 60
-TIMEOUT_SECONDS = 10
-# 24 Stunden bei einer Messung pro Minute
-MAX_SAMPLES = 24 * 60
+INTERVAL_SECONDS = 60  # Abstand zwischen zwei Messungen in Sekunden
+TIMEOUT_SECONDS = 10  # Obergrenze für eine Anfrage in Sekunden
+MAXIMUM_SAMPLES = 24 * 60  # Messungen je Ziel: 24 Stunden bei einer Messung pro Minute
+
+latency_task: asyncio.Task | None = None  # Laufender Mess-Task, None solange keiner läuft
 
 
 @dataclass
 class Target:
-    label: str
-    url: str
-    headers: dict[str, str]
-    is_ok: Callable[[int], bool]
-    samples: deque[dict] = field(default_factory=lambda: deque(maxlen=MAX_SAMPLES))
+    label: str  # Name des Ziels im Log
+    url: str  # Adresse des Health-Endpunkts
+    headers: dict[str, str]  # Header der Anfrage
+    reachability_check: Callable[[int], bool]  # Prüfung, ob ein Statuscode als erreichbar gilt
+    samples: deque[dict] = field(default_factory=lambda: deque(maxlen=MAXIMUM_SAMPLES))  # Messungen der letzten 24 Stunden
     # Für das Log: nur Wechsel zwischen erreichbar und nicht erreichbar melden,
     # nicht jede einzelne Messung
-    last_ok: bool | None = None
+    was_reachable: bool | None = None  # Erreichbarkeit bei der letzten Messung, None vor der ersten
 
 
-supabase_target = Target(
+supabase_target = Target(  # Messziel Supabase, ohne Anmeldung
     label="Supabase",
     url=f"{settings.supabase_url}/auth/v1/health",
     headers={"apikey": settings.supabase_publishable_key},
-    is_ok=lambda status: status < 500,
+    reachability_check=lambda status: status < 500,
 )
-storage_target = Target(
+storage_target = Target(  # Messziel Storage-Worker, der dafür R2 anfragt
     label="Speicher",
     url=f"{settings.storage_url.rstrip('/')}/health/storage",
     headers={"User-Agent": USER_AGENT},
-    is_ok=lambda status: status == 200,
+    reachability_check=lambda status: status == 200,
 )
-targets = (supabase_target, storage_target)
-samples = supabase_target.samples
-storage_samples = storage_target.samples
-task: asyncio.Task | None = None
+targets = (supabase_target, storage_target)  # Alle Ziele, die gemessen werden
+supabase_samples = supabase_target.samples  # Messungen von Supabase
+storage_samples = storage_target.samples  # Messungen des Speichers
 
 
-async def measure(client: httpx.AsyncClient, target: Target) -> dict:
-    """Eine Messung. Erreichbar heißt: is_ok des Ziels nimmt den Status an."""
-    measured_at = datetime.now(UTC).isoformat()
-    started = time.perf_counter()
-    try:
-        response = await client.get(target.url, headers=target.headers)
-    except httpx.HTTPError as error:
-        return {"at": measured_at, "ms": None, "ok": False, "reason": type(error).__name__}
-    milliseconds = round((time.perf_counter() - started) * 1000)
-    ok = target.is_ok(response.status_code)
-    return {"at": measured_at, "ms": milliseconds, "ok": ok, "reason": None if ok else f"Status {response.status_code}"}
+# Lebenszyklus
 
-
-def record(target: Target, sample: dict) -> None:
-    reason = sample.pop("reason")
-    target.samples.append(sample)
-    if sample["ok"] == target.last_ok:
+def start() -> None:
+    global latency_task
+    if latency_task is not None and not latency_task.done():
         return
-    if not sample["ok"]:
-        logger.warning("%s nicht erreichbar (%s)", target.label, reason)
-    elif target.last_ok is not None:
-        logger.info("%s wieder erreichbar (%d ms)", target.label, sample["ms"])
-    target.last_ok = sample["ok"]
+    latency_task = asyncio.create_task(measure_periodically(), name="latency-monitor")
+
+
+async def stop() -> None:
+    global latency_task
+    if latency_task is None:
+        return
+    latency_task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await latency_task
+    latency_task = None
+
+
+# Messung
+
+async def measure_periodically() -> None:
+    """Misst im Takt von INTERVAL_SECONDS, bis der Task abgebrochen wird
+
+    Ein unerwarteter Fehler beendet die Schleife nicht, er landet nur im Log.
+    """
+    async with httpx.AsyncClient(timeout=TIMEOUT_SECONDS) as client:
+        while True:
+            start_time = time.monotonic()
+            await asyncio.gather(*(measure_and_record(client, target) for target in targets))
+            await asyncio.sleep(max(0.0, INTERVAL_SECONDS - (time.monotonic() - start_time)))
 
 
 async def measure_and_record(client: httpx.AsyncClient, target: Target) -> None:
@@ -97,36 +108,43 @@ async def measure_and_record(client: httpx.AsyncClient, target: Target) -> None:
         logger.error("Antwortzeit nicht gemessen: %s (%s)", target.label, type(error).__name__, exc_info=error)
 
 
-async def run() -> None:
-    """Misst im Takt von INTERVAL_SECONDS, bis der Task abgebrochen wird.
+async def measure(client: httpx.AsyncClient, target: Target) -> dict:
+    """Misst die Antwortzeit eines Ziels einmal
 
-    Ein unerwarteter Fehler beendet die Schleife nicht, er landet nur im Log.
+    Erreichbar heißt: reachability_check des Ziels nimmt den Statuscode an.
     """
-    async with httpx.AsyncClient(timeout=TIMEOUT_SECONDS) as client:
-        while True:
-            started = time.monotonic()
-            await asyncio.gather(*(measure_and_record(client, target) for target in targets))
-            await asyncio.sleep(max(0.0, INTERVAL_SECONDS - (time.monotonic() - started)))
+    measured_at = datetime.now(UTC).isoformat()
+    start_time = time.perf_counter()
+    try:
+        response = await client.get(target.url, headers=target.headers)
+    except httpx.HTTPError as error:
+        return {"at": measured_at, "ms": None, "ok": False, "reason": type(error).__name__}
+    latency_milliseconds = round((time.perf_counter() - start_time) * 1000)
+    is_reachable = target.reachability_check(response.status_code)
+    return {
+        "at": measured_at,
+        "ms": latency_milliseconds,
+        "ok": is_reachable,
+        "reason": None if is_reachable else f"Status {response.status_code}",
+    }
 
 
-def start() -> None:
-    global task
-    if task is not None and not task.done():
+def record(target: Target, sample: dict) -> None:
+    reason = sample.pop("reason")
+    target.samples.append(sample)
+    if sample["ok"] == target.was_reachable:
         return
-    task = asyncio.create_task(run(), name="latency-monitor")
+    if not sample["ok"]:
+        logger.warning("%s nicht erreichbar (%s)", target.label, reason)
+    elif target.was_reachable is not None:
+        logger.info("%s wieder erreichbar (%d ms)", target.label, sample["ms"])
+    target.was_reachable = sample["ok"]
 
 
-async def stop() -> None:
-    global task
-    if task is None:
-        return
-    task.cancel()
-    with contextlib.suppress(asyncio.CancelledError):
-        await task
-    task = None
-
+# Endpunkt
 
 # Verlängert die Session nicht, die Website fragt das regelmäßig ab.
-@router.get("/api/latency", dependencies=[Depends(existing_session)])
+@router.get("/api/latency", dependencies=[Depends(require_session_without_extending)])
 async def get_latency() -> dict:
-    return {"interval_seconds": INTERVAL_SECONDS, "samples": list(samples), "storage_samples": list(storage_samples)}
+    """Gibt den Messabstand und die Messungen von Supabase und Speicher zurück"""
+    return {"interval_seconds": INTERVAL_SECONDS, "samples": list(supabase_samples), "storage_samples": list(storage_samples)}

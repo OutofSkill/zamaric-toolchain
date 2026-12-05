@@ -1,12 +1,15 @@
-import { describe, test } from "node:test";
+// Pakete
 import assert from "node:assert/strict";
-import { contentCheckNames, evaluateContent, findingKey } from "../static/content_checks.js";
+import { describe, test } from "node:test";
 
-const now = new Date("2026-11-24T12:00:00Z");
-const releaseAt = "2026-11-26T03:00:00+00:00";
-const waitingUntil = "2026-12-01T03:00:00+00:00";
+// Eigene Dateien
+import { computeFindingKey, contentCheckNames, evaluateContent } from "../static/content_checks.js";
 
-const instruments = [
+const evaluationTime = new Date("2026-11-24T12:00:00Z"); // Fester Prüfzeitpunkt aller Tests
+const pendingChangeReleaseAt = "2026-11-26T03:00:00+00:00"; // Freigabe der wartenden Änderungen
+const pendingSongReleaseAt = "2026-12-01T03:00:00+00:00"; // Freigabe des wartenden Songs
+
+const instruments = [ // Instrumente im Snapshot
   { id: 1, name: "Trompete", transposition: "B" },
   { id: 2, name: "Posaune", transposition: "C" },
   { id: 3, name: "Altsaxophon", transposition: "Es" },
@@ -14,43 +17,7 @@ const instruments = [
   { id: 5, name: "DrumSet", transposition: "" },
 ];
 
-let nextId = 1000;
-
-const letter = (name, seconds, countInId = 10) => ({ name, position_ms: seconds * 1000, count_in_id: countInId });
-const countIn = (id, name, extra = {}) => ({ id, name, duration_ms: 2000, release_at: null, replaces_id: null, ...extra });
-const playback = (type, letters, extra = {}) => ({
-  id: nextId++,
-  type,
-  duration_ms: 300000,
-  instrument_mode: "all",
-  instrument_ids: [],
-  release_at: null,
-  replaces_id: null,
-  letters,
-  ...extra,
-});
-const sheet = (partId, levelId, extra = {}) => ({ id: nextId++, part_id: partId, level_id: levelId, release_at: null, replaces_id: null, ...extra });
-const song = (name, { playbacks = [], countIns = [countIn(10, "4-4")], sheetMusic = [], releaseAt: songReleaseAt = null } = {}) => ({
-  id: nextId++,
-  name,
-  category_id: 1,
-  release_at: songReleaseAt,
-  count_ins: countIns,
-  playbacks,
-  sheet_music: sheetMusic,
-});
-const snapshot = (songs, { parts = [], instrumentParts = [] } = {}) => ({
-  generated_at: now.toISOString(),
-  categories: [{ id: 1, name: "Konzert", position: 0 }],
-  levels: [{ id: 1, name: "Normal" }, { id: 2, name: "Leicht" }],
-  instruments,
-  parts,
-  instrument_parts: instrumentParts,
-  songs,
-});
-const evaluate = (songs, options) => evaluateContent(snapshot(songs, options), now);
-const withCheck = (findings, check) => findings.filter((finding) => finding.check === check);
-const startLetters = () => [letter("A", 0), letter("B", 10)];
+let nextId = 1000; // Nächste freie ID für Songs, Playbacks und Noten
 
 describe("Inhaltsprüfung der Entwicklerseite", () => {
   test("kennt jede Prüfung genau einmal", () => {
@@ -59,46 +26,46 @@ describe("Inhaltsprüfung der Entwicklerseite", () => {
   });
 
   test("meldet einen Tippfehler im Zusatz mit Vorschlag", () => {
-    const typo = playback("Trompte", startLetters());
-    const [finding] = withCheck(evaluate([song("Alba", { playbacks: [typo] })]), "unknown_type_instrument");
+    const playbackWithTypo = createPlayback("Trompte", createDefaultRehearsalMarks());
+    const [finding] = filterFindingsByCheck(evaluate([createSong("Alba", { playbacks: [playbackWithTypo] })]), "unknown_type_instrument");
     assert.equal(finding.severity, "warning");
-    assert.equal(finding.row_id, typo.id);
-    assert.equal(finding.subject, `playback:${typo.id}`);
+    assert.equal(finding.row_id, playbackWithTypo.id);
+    assert.equal(finding.subject, `playback:${playbackWithTypo.id}`);
     assert.equal(finding.target, "Playback „Trompte“");
     assert.equal(finding.detail, "Tippfehler im Zusatz: „Trompte“ → „Trompete“");
     assert.equal(finding.state, null);
   });
 
   test("meldet ein mehrdeutiges Instrument im Zusatz als Fehler", () => {
-    const findings = evaluate([song("Alba", { playbacks: [playback("Saxophon", startLetters())] })]);
-    const [finding] = withCheck(findings, "ambiguous_type_instrument");
+    const findings = evaluate([createSong("Alba", { playbacks: [createPlayback("Saxophon", createDefaultRehearsalMarks())] })]);
+    const [finding] = filterFindingsByCheck(findings, "ambiguous_type_instrument");
     assert.equal(finding.severity, "error");
     assert.match(finding.detail, /^„Saxophon“ ist kein genaues Instrument, gemeint ist eines von: Altsaxophon, Tenorsaxophon → „Altsaxophon“$/);
   });
 
   test("warnt nur, wenn ein Instrument aus dem Zusatz das Playback nicht sieht", () => {
     const findings = evaluate([
-      song("Für alle", { playbacks: [playback("Trompete", startLetters())] }),
-      song("Nur Posaune", { playbacks: [playback("Trompete", startLetters(), { instrument_mode: "only", instrument_ids: [2] })] }),
-      song("Mit Posaune", { playbacks: [playback("Trompete", startLetters(), { instrument_mode: "only", instrument_ids: [1, 2] })] }),
-      song("Außer Trompete", { playbacks: [playback("Trompete", startLetters(), { instrument_mode: "except", instrument_ids: [1] })] }),
-      song("Drums sehen", { playbacks: [playback("ohne Drums", startLetters())] }),
-      song("Drums sehen nicht", { playbacks: [playback("ohne Drums", startLetters(), { instrument_mode: "except", instrument_ids: [5] })] }),
+      createSong("Für alle", { playbacks: [createPlayback("Trompete", createDefaultRehearsalMarks())] }),
+      createSong("Nur Posaune", { playbacks: [createPlayback("Trompete", createDefaultRehearsalMarks(), { instrument_mode: "only", instrument_ids: [2] })] }),
+      createSong("Mit Posaune", { playbacks: [createPlayback("Trompete", createDefaultRehearsalMarks(), { instrument_mode: "only", instrument_ids: [1, 2] })] }),
+      createSong("Außer Trompete", { playbacks: [createPlayback("Trompete", createDefaultRehearsalMarks(), { instrument_mode: "except", instrument_ids: [1] })] }),
+      createSong("Drums sehen", { playbacks: [createPlayback("ohne Drums", createDefaultRehearsalMarks())] }),
+      createSong("Drums sehen nicht", { playbacks: [createPlayback("ohne Drums", createDefaultRehearsalMarks(), { instrument_mode: "except", instrument_ids: [5] })] }),
     ]);
-    const visibility = withCheck(findings, "visibility_differs_from_type");
+    const visibilityFindings = filterFindingsByCheck(findings, "visibility_differs_from_type");
     assert.deepEqual(
-      visibility.map((finding) => [finding.song_name, finding.detail]),
+      visibilityFindings.map((finding) => [finding.song_name, finding.detail]),
       [
         ["Außer Trompete", "Im Zusatz genannt, sieht es nicht: Trompete in B (für alle außer Trompete in B)"],
         ["Drums sehen nicht", "Im Zusatz genannt, sieht es nicht: DrumSet (für alle außer DrumSet)"],
         ["Nur Posaune", "Im Zusatz genannt, sieht es nicht: Trompete in B (nur für Posaune in C)"],
       ],
     );
-    assert.ok(visibility.every((finding) => finding.severity === "warning"));
+    assert.ok(visibilityFindings.every((finding) => finding.severity === "warning"));
   });
 
   test("meldet ein Playback ohne Buchstaben und prüft dann keine Buchstaben", () => {
-    const findings = evaluate([song("Alba", { playbacks: [playback("Normal", [])] })]);
+    const findings = evaluate([createSong("Alba", { playbacks: [createPlayback("Normal", [])] })]);
     assert.deepEqual(
       findings.map((finding) => [finding.check, finding.detail]),
       [["playback_without_letters", "Keine Buchstaben"]],
@@ -107,61 +74,61 @@ describe("Inhaltsprüfung der Entwicklerseite", () => {
 
   test("meldet doppelte Buchstaben, außer nach D.S. oder D.C.", () => {
     const findings = evaluate([
-      song("Doppelt", { playbacks: [playback("Normal", [letter("A", 0), letter("B", 10), letter("A", 20)])] }),
-      song("Sprung", { playbacks: [playback("Normal", [letter("A", 0), letter("B", 10), letter("D.S.", 20), letter("A", 30)])] }),
+      createSong("Doppelt", { playbacks: [createPlayback("Normal", [createRehearsalMark("A", 0), createRehearsalMark("B", 10), createRehearsalMark("A", 20)])] }),
+      createSong("Sprung", { playbacks: [createPlayback("Normal", [createRehearsalMark("A", 0), createRehearsalMark("B", 10), createRehearsalMark("D.S.", 20), createRehearsalMark("A", 30)])] }),
     ]);
-    const duplicates = withCheck(findings, "duplicate_letter");
+    const duplicateFindings = filterFindingsByCheck(findings, "duplicate_letter");
     assert.deepEqual(
-      duplicates.map((finding) => [finding.song_name, finding.severity, finding.detail]),
+      duplicateFindings.map((finding) => [finding.song_name, finding.severity, finding.detail]),
       [["Doppelt", "error", "„A“ doppelt bei 0:20"]],
     );
   });
 
   test("meldet einen ersten Buchstaben, der nicht bei 0:00 beginnt", () => {
-    const findings = evaluate([song("Alba", { playbacks: [playback("Normal", [letter("A", 5), letter("B", 10)])] })]);
+    const findings = evaluate([createSong("Alba", { playbacks: [createPlayback("Normal", [createRehearsalMark("A", 5), createRehearsalMark("B", 10)])] })]);
     assert.deepEqual(
-      withCheck(findings, "first_letter_not_at_start").map((finding) => finding.detail),
+      filterFindingsByCheck(findings, "first_letter_not_at_start").map((finding) => finding.detail),
       ["„A“ beginnt nicht bei 0:00"],
     );
   });
 
   test("meldet einen Einzähler im falschen Tempo", () => {
     const findings = evaluate([
-      song("Alba", {
-        countIns: [countIn(10, "4-4"), countIn(11, "4-4 langsamer")],
-        playbacks: [playback("langsamer", [letter("A", 0, 10), letter("B", 10, 11)])],
+      createSong("Alba", {
+        countIns: [createCountIn(10, "4-4"), createCountIn(11, "4-4 langsamer")],
+        playbacks: [createPlayback("langsamer", [createRehearsalMark("A", 0, 10), createRehearsalMark("B", 10, 11)])],
       }),
     ]);
     assert.deepEqual(
-      withCheck(findings, "count_in_tempo_mismatch").map((finding) => finding.detail),
+      filterFindingsByCheck(findings, "count_in_tempo_mismatch").map((finding) => finding.detail),
       ["Langsames Playback mit Einzähler „4-4“ bei „A“, gemeint „4-4 langsamer“?"],
     );
   });
 
   test("vergleicht die Buchstaben der Varianten einer Gruppe", () => {
-    const withoutDrums = playback("ohne Drums", [letter("A", 0), letter("C", 20)]);
+    const withoutDrumsPlayback = createPlayback("ohne Drums", [createRehearsalMark("A", 0), createRehearsalMark("C", 20)]);
     const findings = evaluate([
-      song("Alba", { playbacks: [playback("Normal", [letter("A", 0), letter("B", 10), letter("C", 20)]), withoutDrums] }),
+      createSong("Alba", { playbacks: [createPlayback("Normal", [createRehearsalMark("A", 0), createRehearsalMark("B", 10), createRehearsalMark("C", 20)]), withoutDrumsPlayback] }),
     ]);
-    const [finding] = withCheck(findings, "letters_differ_between_variants");
-    assert.equal(finding.row_id, withoutDrums.id);
+    const [finding] = filterFindingsByCheck(findings, "letters_differ_between_variants");
+    assert.equal(finding.row_id, withoutDrumsPlayback.id);
     assert.equal(finding.target, "Playback „ohne Drums“");
     assert.equal(finding.detail, "Fehlt „B“ (vgl. „Normal“)");
   });
 
   test("meldet zeitlich verschobene Buchstaben einer Variante", () => {
-    const seconds = [0, 60, 120, 180, 240];
-    const names = ["A", "B", "C", "D", "E"];
+    const rehearsalMarkSeconds = [0, 60, 120, 180, 240];
+    const rehearsalMarkNames = ["A", "B", "C", "D", "E"];
     const findings = evaluate([
-      song("Alba", {
+      createSong("Alba", {
         playbacks: [
-          playback("Normal", names.map((name, index) => letter(name, seconds[index]))),
-          playback("lauter", names.map((name, index) => letter(name, name === "C" ? 130 : seconds[index]))),
+          createPlayback("Normal", rehearsalMarkNames.map((name, index) => createRehearsalMark(name, rehearsalMarkSeconds[index]))),
+          createPlayback("lauter", rehearsalMarkNames.map((name, index) => createRehearsalMark(name, name === "C" ? 130 : rehearsalMarkSeconds[index]))),
         ],
       }),
     ]);
     assert.deepEqual(
-      withCheck(findings, "letter_time_differs_between_variants").map((finding) => finding.detail),
+      filterFindingsByCheck(findings, "letter_time_differs_between_variants").map((finding) => finding.detail),
       ["„C“ bei 2:10, erwartet ~2:00"],
     );
   });
@@ -174,12 +141,15 @@ describe("Inhaltsprüfung der Entwicklerseite", () => {
     ];
     const findings = evaluate(
       [
-        song("Alba", { playbacks: [playback("Normal", startLetters())], sheetMusic: [sheet(20, 1), sheet(20, 2), sheet(21, 1)] }),
-        song("Tequila", { playbacks: [playback("Normal", startLetters())], sheetMusic: [sheet(20, 1)] }),
+        createSong("Alba", {
+          playbacks: [createPlayback("Normal", createDefaultRehearsalMarks())],
+          sheetMusicEntries: [createSheetMusic(20, 1), createSheetMusic(20, 2), createSheetMusic(21, 1)],
+        }),
+        createSong("Tequila", { playbacks: [createPlayback("Normal", createDefaultRehearsalMarks())], sheetMusicEntries: [createSheetMusic(20, 1)] }),
       ],
       { parts, instrumentParts: [{ part_id: 21, instrument_id: 1 }] },
     );
-    const partFindings = withCheck(findings, "part_without_viewers");
+    const partFindings = filterFindingsByCheck(findings, "part_without_viewers");
     assert.equal(partFindings.length, 1);
     assert.deepEqual(
       {
@@ -196,107 +166,175 @@ describe("Inhaltsprüfung der Entwicklerseite", () => {
 
   test("Schlüssel einer Stimme ohne Instrument ändert sich nicht mit der Zahl der Noten", () => {
     const parts = [{ id: 20, name: "Akkordblatt", transposition: "C" }];
-    const one = withCheck(evaluate([song("Alba", { sheetMusic: [sheet(20, 1)] })], { parts }), "part_without_viewers");
-    const two = withCheck(
-      evaluate([song("Alba", { sheetMusic: [sheet(20, 1)] }), song("Tequila", { sheetMusic: [sheet(20, 1)] })], { parts }),
+    const findingsForOneSong = filterFindingsByCheck(
+      evaluate([createSong("Alba", { sheetMusicEntries: [createSheetMusic(20, 1)] })], { parts }),
       "part_without_viewers",
     );
-    assert.equal(one[0].usage, "1 Notenblatt in 1 Song");
-    assert.equal(two[0].usage, "2 Notenblätter in 2 Songs");
-    assert.equal(one[0].key, two[0].key);
+    const findingsForTwoSongs = filterFindingsByCheck(
+      evaluate(
+        [createSong("Alba", { sheetMusicEntries: [createSheetMusic(20, 1)] }), createSong("Tequila", { sheetMusicEntries: [createSheetMusic(20, 1)] })],
+        { parts },
+      ),
+      "part_without_viewers",
+    );
+    assert.equal(findingsForOneSong[0].usage, "1 Notenblatt in 1 Song");
+    assert.equal(findingsForTwoSongs[0].usage, "2 Notenblätter in 2 Songs");
+    assert.equal(findingsForOneSong[0].key, findingsForTwoSongs[0].key);
   });
 
   test("vergleicht Namen in Unicode-Form NFC", () => {
-    const decomposed = (text) => text.normalize("NFD");
+    const decomposeText = (text) => text.normalize("NFD");
     const flugelhorn = { id: 7, name: "Flügelhorn", transposition: "B" };
     const findings = evaluateContent(
       {
-        ...snapshot([
-          song(decomposed("Grüße"), {
-            countIns: [countIn(10, decomposed("Zähler")), countIn(11, "Zähler langsamer")],
+        ...createSnapshot([
+          createSong(decomposeText("Grüße"), {
+            countIns: [createCountIn(10, decomposeText("Zähler")), createCountIn(11, "Zähler langsamer")],
             playbacks: [
-              playback(decomposed("Flügelhorn"), startLetters(), { instrument_mode: "only", instrument_ids: [1] }),
-              playback("langsamer", [letter("A", 0, 10)]),
+              createPlayback(decomposeText("Flügelhorn"), createDefaultRehearsalMarks(), { instrument_mode: "only", instrument_ids: [1] }),
+              createPlayback("langsamer", [createRehearsalMark("A", 0, 10)]),
             ],
           }),
         ]),
         instruments: [...instruments, flugelhorn],
       },
-      now,
+      evaluationTime,
     );
-    assert.deepEqual(withCheck(findings, "unknown_type_instrument"), []);
+    assert.deepEqual(filterFindingsByCheck(findings, "unknown_type_instrument"), []);
     assert.deepEqual(
-      withCheck(findings, "visibility_differs_from_type").map((finding) => [finding.song_name, finding.target, finding.detail]),
+      filterFindingsByCheck(findings, "visibility_differs_from_type").map((finding) => [finding.song_name, finding.target, finding.detail]),
       [["Grüße", "Playback „Flügelhorn“", "Im Zusatz genannt, sieht es nicht: Flügelhorn in B (nur für Trompete in B)"]],
     );
     assert.deepEqual(
-      withCheck(findings, "count_in_tempo_mismatch").map((finding) => finding.detail),
+      filterFindingsByCheck(findings, "count_in_tempo_mismatch").map((finding) => finding.detail),
       ["Langsames Playback mit Einzähler „Zähler“ bei „A“, gemeint „Zähler langsamer“?"],
     );
   });
 
   test("prüft Songs mit wartender Änderung sichtbar und nach der Freigabe", () => {
-    const normal = playback("Normal", [letter("A", 0), letter("B", 10), letter("A", 20)]);
-    const normalPending = playback("Normal", [letter("A", 3), letter("B", 10), letter("C", 20)], { release_at: releaseAt, replaces_id: normal.id });
-    const typo = playback("Trompte", startLetters());
-    const added = playback("Posaune", [], { release_at: releaseAt });
-    const findings = evaluate([song("Alba", { playbacks: [normal, normalPending, typo, added] })]);
-    const summary = findings.map((finding) => [finding.check, finding.row_id, finding.state.kind, finding.state.release_at]);
-    assert.deepEqual(summary, [
-      ["duplicate_letter", normal.id, "fixed", releaseAt],
-      ["unknown_type_instrument", typo.id, "visible", null],
-      ["playback_without_letters", added.id, "coming", releaseAt],
-      ["first_letter_not_at_start", normal.id, "coming", releaseAt],
+    const normalPlayback = createPlayback("Normal", [createRehearsalMark("A", 0), createRehearsalMark("B", 10), createRehearsalMark("A", 20)]);
+    const pendingNormalPlayback = createPlayback("Normal", [createRehearsalMark("A", 3), createRehearsalMark("B", 10), createRehearsalMark("C", 20)], {
+      release_at: pendingChangeReleaseAt,
+      replaces_id: normalPlayback.id,
+    });
+    const playbackWithTypo = createPlayback("Trompte", createDefaultRehearsalMarks());
+    const addedPlayback = createPlayback("Posaune", [], { release_at: pendingChangeReleaseAt });
+    const findings = evaluate([createSong("Alba", { playbacks: [normalPlayback, pendingNormalPlayback, playbackWithTypo, addedPlayback] })]);
+    const findingSummaries = findings.map((finding) => [finding.check, finding.row_id, finding.state.kind, finding.state.release_at]);
+    assert.deepEqual(findingSummaries, [
+      ["duplicate_letter", normalPlayback.id, "fixed", pendingChangeReleaseAt],
+      ["unknown_type_instrument", playbackWithTypo.id, "visible", null],
+      ["playback_without_letters", addedPlayback.id, "coming", pendingChangeReleaseAt],
+      ["first_letter_not_at_start", normalPlayback.id, "coming", pendingChangeReleaseAt],
     ]);
   });
 
   test("liest Einzähler einer wartenden Änderung über ihre ersetzte Zeile", () => {
-    const pendingCountIn = countIn(12, "4-4", { release_at: releaseAt, replaces_id: 10 });
-    const slow = playback("langsamer", [letter("A", 0, 11)]);
+    const pendingCountIn = createCountIn(12, "4-4", { release_at: pendingChangeReleaseAt, replaces_id: 10 });
+    const slowPlayback = createPlayback("langsamer", [createRehearsalMark("A", 0, 11)]);
     const findings = evaluate([
-      song("Alba", {
-        countIns: [countIn(10, "4-4"), countIn(11, "4-4 langsamer"), pendingCountIn],
-        playbacks: [slow, playback("langsamer", [letter("A", 0, 12)], { release_at: releaseAt, replaces_id: slow.id })],
+      createSong("Alba", {
+        countIns: [createCountIn(10, "4-4"), createCountIn(11, "4-4 langsamer"), pendingCountIn],
+        playbacks: [
+          slowPlayback,
+          createPlayback("langsamer", [createRehearsalMark("A", 0, 12)], { release_at: pendingChangeReleaseAt, replaces_id: slowPlayback.id }),
+        ],
       }),
     ]);
     assert.deepEqual(
-      withCheck(findings, "count_in_tempo_mismatch").map((finding) => [finding.row_id, finding.state.kind, finding.detail]),
-      [[slow.id, "coming", "Langsames Playback mit Einzähler „4-4“ bei „A“, gemeint „4-4 langsamer“?"]],
+      filterFindingsByCheck(findings, "count_in_tempo_mismatch").map((finding) => [finding.row_id, finding.state.kind, finding.detail]),
+      [[slowPlayback.id, "coming", "Langsames Playback mit Einzähler „4-4“ bei „A“, gemeint „4-4 langsamer“?"]],
     );
   });
 
   test("prüft wartende Songs einmal und nennt den Freigabetag", () => {
     const findings = evaluate([
-      song("Neu", { releaseAt: waitingUntil, playbacks: [playback("Normal", [])] }),
-      song("Freigegeben", { releaseAt: "2026-11-01T03:00:00+00:00", playbacks: [playback("Normal", [])] }),
+      createSong("Neu", { releaseAt: pendingSongReleaseAt, playbacks: [createPlayback("Normal", [])] }),
+      createSong("Freigegeben", { releaseAt: "2026-11-01T03:00:00+00:00", playbacks: [createPlayback("Normal", [])] }),
     ]);
     assert.deepEqual(
       findings.map((finding) => [finding.song_name, finding.state]),
       [
         ["Freigegeben", null],
-        ["Neu", { kind: "waiting", release_at: waitingUntil }],
+        ["Neu", { kind: "waiting", release_at: pendingSongReleaseAt }],
       ],
     );
   });
 
   test("Schlüssel hängt nur an Art, Prüfung, Betroffenem und Detail", () => {
-    const [finding] = evaluate([song("Alba", { playbacks: [playback("Normal", [])] })]);
+    const [finding] = evaluate([createSong("Alba", { playbacks: [createPlayback("Normal", [])] })]);
     assert.match(finding.key, /^[0-9a-f]{64}$/);
-    assert.equal(findingKey(finding), finding.key);
-    assert.equal(findingKey({ ...finding, state: { kind: "coming", release_at: releaseAt }, target: "anders", song_name: "anders" }), finding.key);
-    assert.notEqual(findingKey({ ...finding, detail: "Anderes Detail" }), finding.key);
-    assert.notEqual(findingKey({ ...finding, subject: "playback:1" }), finding.key);
-    assert.notEqual(findingKey({ ...finding, check: "duplicate_letter" }), finding.key);
+    assert.equal(computeFindingKey(finding), finding.key);
+    assert.equal(
+      computeFindingKey({ ...finding, state: { kind: "coming", release_at: pendingChangeReleaseAt }, target: "anders", song_name: "anders" }),
+      finding.key,
+    );
+    assert.notEqual(computeFindingKey({ ...finding, detail: "Anderes Detail" }), finding.key);
+    assert.notEqual(computeFindingKey({ ...finding, subject: "playback:1" }), finding.key);
+    assert.notEqual(computeFindingKey({ ...finding, check: "duplicate_letter" }), finding.key);
   });
 
   test("Schlüssel bleibt nach der Freigabe gleich", () => {
-    const normal = playback("Normal", startLetters());
-    const pending = playback("Normal", [letter("A", 3), letter("B", 10)], { release_at: releaseAt, replaces_id: normal.id });
-    const before = withCheck(evaluate([song("Alba", { playbacks: [normal, pending] })]), "first_letter_not_at_start");
-    const released = { ...normal, letters: pending.letters };
-    const after = withCheck(evaluate([song("Alba", { playbacks: [released] })]), "first_letter_not_at_start");
-    assert.equal(before[0].state.kind, "coming");
-    assert.equal(after[0].state, null);
-    assert.equal(after[0].key, before[0].key);
+    const normalPlayback = createPlayback("Normal", createDefaultRehearsalMarks());
+    const pendingPlayback = createPlayback("Normal", [createRehearsalMark("A", 3), createRehearsalMark("B", 10)], {
+      release_at: pendingChangeReleaseAt,
+      replaces_id: normalPlayback.id,
+    });
+    const findingsBeforeRelease = filterFindingsByCheck(evaluate([createSong("Alba", { playbacks: [normalPlayback, pendingPlayback] })]), "first_letter_not_at_start");
+    const releasedPlayback = { ...normalPlayback, letters: pendingPlayback.letters };
+    const findingsAfterRelease = filterFindingsByCheck(evaluate([createSong("Alba", { playbacks: [releasedPlayback] })]), "first_letter_not_at_start");
+    assert.equal(findingsBeforeRelease[0].state.kind, "coming");
+    assert.equal(findingsAfterRelease[0].state, null);
+    assert.equal(findingsAfterRelease[0].key, findingsBeforeRelease[0].key);
   });
 });
+
+/** Wertet einen Snapshot aus [songs] zum festen Prüfzeitpunkt aus; [options] gehen an den Snapshot */
+const evaluate = (songs, options) => evaluateContent(createSnapshot(songs, options), evaluationTime);
+
+const createSnapshot = (songs, { parts = [], instrumentParts = [] } = {}) => ({
+  generated_at: evaluationTime.toISOString(),
+  categories: [{ id: 1, name: "Konzert", position: 0 }],
+  levels: [{ id: 1, name: "Normal" }, { id: 2, name: "Leicht" }],
+  instruments,
+  parts,
+  instrument_parts: instrumentParts,
+  songs,
+});
+
+/** Gibt nur die Funde der Prüfung [checkName] zurück */
+const filterFindingsByCheck = (findings, checkName) => findings.filter((finding) => finding.check === checkName);
+
+const createSong = (name, { playbacks = [], countIns = [createCountIn(10, "4-4")], sheetMusicEntries = [], releaseAt = null } = {}) => ({
+  id: nextId++,
+  name,
+  category_id: 1,
+  release_at: releaseAt,
+  count_ins: countIns,
+  playbacks,
+  sheet_music: sheetMusicEntries,
+});
+
+/** Erstellt einen sichtbaren Einzähler mit 2 s Länge; [overrides] ersetzt einzelne Felder */
+const createCountIn = (id, name, overrides = {}) => ({ id, name, duration_ms: 2000, release_at: null, replaces_id: null, ...overrides });
+
+const createPlayback = (variant, rehearsalMarks, overrides = {}) => ({
+  id: nextId++,
+  type: variant,
+  duration_ms: 300000,
+  instrument_mode: "all",
+  instrument_ids: [],
+  release_at: null,
+  replaces_id: null,
+  letters: rehearsalMarks,
+  ...overrides,
+});
+
+/** Erstellt die gültigen Buchstaben A bei 0:00 und B bei 0:10 */
+const createDefaultRehearsalMarks = () => [createRehearsalMark("A", 0), createRehearsalMark("B", 10)];
+
+/** Erstellt einen Buchstaben bei [seconds] Sekunden mit dem Einzähler [countInId] */
+const createRehearsalMark = (name, seconds, countInId = 10) => ({ name, position_ms: seconds * 1000, count_in_id: countInId });
+
+/** Erstellt sichtbare Noten für Stimme [partId] und Level [levelId] */
+const createSheetMusic = (partId, levelId, overrides = {}) => ({ id: nextId++, part_id: partId, level_id: levelId, release_at: null, replaces_id: null, ...overrides });

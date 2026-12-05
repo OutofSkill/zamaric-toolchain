@@ -5,20 +5,23 @@ Upload-Tool macht das beim Laden eines Songs (GET /api/songs/{id}), die
 Entwicklerseite auf Knopfdruck für alle Zeilen ohne Prüfsumme.
 """
 
+# Standardbibliothek
 import hashlib
 import logging
 
+# Pakete
 from supabase import AsyncClient
 
+# Eigene Dateien
 from storage import AUDIO_BUCKET, SHEET_MUSIC_BUCKET, download_file
 
-logger = logging.getLogger("zamaric")
+logger = logging.getLogger("zamaric")  # Gemeinsamer Logger „zamaric“
 
-FILE_TABLES = (("count_in", AUDIO_BUCKET), ("playback", AUDIO_BUCKET), ("sheet_music", SHEET_MUSIC_BUCKET))
+FILE_TABLES = (("count_in", AUDIO_BUCKET), ("playback", AUDIO_BUCKET), ("sheet_music", SHEET_MUSIC_BUCKET))  # Tabellen mit Dateispalte und ihr Bucket
 
 
-def missing_sha256(query):
-    """Filter für Zeilen mit Datei, aber ohne Prüfsumme."""
+def filter_missing_sha256(query):
+    """Schränkt [query] auf Zeilen mit Datei, aber ohne Prüfsumme ein"""
     return query.is_("sha256", "null").not_.is_("path", "null")
 
 

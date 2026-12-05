@@ -1,8 +1,10 @@
 """GET /api/reference: Nachschlagedaten, gegen die die Website den Song-Ordner prüft."""
 
+# Pakete
 import httpx
 from supabase import AsyncClient, PostgrestAPIError
 
+# Eigene Dateien
 from errors import ApiError
 from queries import select_all
 

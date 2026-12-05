@@ -1,46 +1,48 @@
 """Bereich Datenbank der Entwicklerseite: Integrität, Inhalt, Dateien, Prüfsummen nachtragen, Speicher, Freigaben, Cron, Nachrichten.
 
-Alle Abfragen laufen über RPC-Funktionen der Migrationen dev_site und content_checks. Sie prüfen
-selbst, dass ein Admin aufruft, und lesen nur. Gelöscht wird nur über
-POST /api/files/cleanup, und dort über den Storage-Worker, nie per SQL.
+Die Abfragen laufen über RPC-Funktionen der Migrationen dev_site und content_checks. Sie prüfen
+selbst, dass ein Admin aufruft, und lesen nur. Ausnahme ist das Nachtragen der Prüfsummen
+(select_all und set_file_sha256). Gelöscht wird nur über POST /api/files/cleanup, und dort über
+den Storage-Worker, nie per SQL.
 """
 
-import logging
+# Standardbibliothek
 from datetime import datetime, timezone
+import logging
 
-import httpx
+# Pakete
 from fastapi import APIRouter, BackgroundTasks, Depends
+import httpx
 from supabase import AsyncClient, PostgrestAPIError
 
-import sessions
-from checksums import FILE_TABLES, backfill_sha256, missing_sha256
+# Eigene Dateien
 from errors import ApiError
-from files import remove_unused_files
+from file_cleanup import remove_unused_files
 from queries import PAGE_SIZE, select_all
-from sessions import Session, current_session, existing_session, fresh_client
-from storage import all_files
+import sessions
+from sessions import Session, get_fresh_client, require_session_and_extend, require_session_without_extending
+from sha256_backfill import FILE_TABLES, backfill_sha256, filter_missing_sha256
+from storage import list_all_files
 from web import require_own_origin
 
-logger = logging.getLogger("zamaric")
+logger = logging.getLogger("zamaric")  # Logger der Toolchain
 
-router = APIRouter()
+router = APIRouter()  # Routen des Bereichs Datenbank
 
-# So viele Zeilen holen die Übersichten mit fester Obergrenze
-LARGEST_FILES = 20
-CRON_RUNS = 50
-NOTIFICATIONS = 200
+MAXIMUM_LARGEST_FILES = 20  # Obergrenze der größten Dateien in GET /api/storage
+MAXIMUM_CRON_RUNS = 50  # Obergrenze der Cron-Läufe in den Übersichten
+MAXIMUM_NOTIFICATIONS = 200  # Obergrenze der Nachrichten in GET /api/notifications
 
-# Stand des Nachtragens für GET /api/checksums. Es läuft immer nur ein
-# Durchgang gleichzeitig, auch bei mehreren Logins kurz hintereinander.
-backfill_progress = {"running": False, "total": 0, "done": 0, "failed": 0}
+sha256_backfill_progress = {"running": False, "total": 0, "done": 0, "failed": 0}  # Stand des einzigen Prüfsummen-Nachtrags
 
 
-def database_error(error: Exception) -> ApiError:
-    """Übersetzt einen Fehler von Supabase in einen festen Code für den Browser.
+# Gemeinsam
 
-    Die Funktionen der Migration werfen 'forbidden' bzw. 'not_found'. 42501 ist
-    eine von RLS abgelehnte Zeile, 23503 ein Verweis auf eine Zeile, die es
-    nicht gibt (z. B. eine gelöschte Spalte).
+def translate_database_error(error: Exception) -> ApiError:
+    """Übersetzt einen Fehler von Supabase in einen festen Code für den Browser
+
+    Die Funktionen der Migration werfen 'forbidden' bzw. 'not_found'. 42501 ist eine von RLS abgelehnte
+    Zeile, 23503 ein Verweis auf eine Zeile, die es nicht gibt (z. B. eine gelöschte Spalte).
     """
     if isinstance(error, PostgrestAPIError):
         if error.message == "forbidden" or error.code == "42501":
@@ -50,15 +52,15 @@ def database_error(error: Exception) -> ApiError:
     return ApiError(502, "database_failed", str(error))
 
 
-async def rpc_all(client: AsyncClient, function: str, order_by: list[str], params: dict | None = None) -> list[dict]:
-    """Ruft eine RPC-Funktion auf und liest ihr Ergebnis Seite für Seite.
+async def call_rpc_paged(client: AsyncClient, function: str, order_by: list[str], parameters: dict | None = None) -> list[dict]:
+    """Ruft eine RPC-Funktion auf und liest ihr Ergebnis Seite für Seite
 
     Supabase liefert auch hier höchstens 1000 Zeilen pro Abfrage. Die feste
     Sortierung sorgt dafür, dass beim Blättern keine Zeile doppelt kommt oder fehlt.
     """
     rows = []
     while True:
-        query = client.rpc(function, params or {})
+        query = client.rpc(function, parameters or {})
         for column in order_by:
             query = query.order(column)
         page = (await query.range(len(rows), len(rows) + PAGE_SIZE - 1).execute()).data or []
@@ -67,101 +69,118 @@ async def rpc_all(client: AsyncClient, function: str, order_by: list[str], param
             return rows
 
 
-async def rpc_rows(client: AsyncClient, function: str, params: dict | None = None) -> list[dict]:
-    """Ruft eine RPC-Funktion mit eigener Obergrenze (max_rows) auf, ohne Blättern."""
-    return (await client.rpc(function, params or {}).execute()).data or []
+async def call_rpc(client: AsyncClient, function: str, parameters: dict | None = None) -> list[dict]:
+    """Ruft eine RPC-Funktion mit eigener Obergrenze (max_rows) auf, ohne Blättern"""
+    return (await client.rpc(function, parameters or {}).execute()).data or []
 
 
-def now_iso() -> str:
+def get_now_iso() -> str:
+    """Gibt die aktuelle Zeit in UTC als ISO-8601-Text zurück"""
     return datetime.now(timezone.utc).isoformat()
 
 
-# ---------------------------------------------------------------------------
-# Integrität und Dateien
-# ---------------------------------------------------------------------------
+# Integrität, Inhalt, Dateien
 
 @router.get("/api/integrity")
-async def get_integrity(session: Session = Depends(current_session)) -> dict:
-    client = await fresh_client(session)
-    files = await all_files(client)
+async def get_integrity(session: Session = Depends(require_session_and_extend)) -> dict:
+    client = await get_fresh_client(session)
+    files = await list_all_files(client)
     try:
-        findings = await rpc_all(
+        findings = await call_rpc_paged(
             client, "integrity_report", ["check_name", "table_name", "row_id", "song_id", "detail"], {"files": files}
         )
     except (PostgrestAPIError, httpx.HTTPError) as error:
-        raise database_error(error) from None
-    return {"checked_at": now_iso(), "findings": findings}
+        raise translate_database_error(error) from None
+    return {"checked_at": get_now_iso(), "findings": findings}
 
 
 @router.get("/api/content")
-async def get_content(session: Session = Depends(current_session)) -> dict:
-    client = await fresh_client(session)
+async def get_content(session: Session = Depends(require_session_and_extend)) -> dict:
+    client = await get_fresh_client(session)
     try:
         snapshot = (await client.rpc("content_snapshot", {}).execute()).data
     except (PostgrestAPIError, httpx.HTTPError) as error:
-        raise database_error(error) from None
+        raise translate_database_error(error) from None
     if not isinstance(snapshot, dict):
         raise ApiError(502, "database_failed", "content_snapshot ohne Ergebnis")
     return snapshot
 
 
 @router.get("/api/files")
-async def get_files(session: Session = Depends(current_session)) -> dict:
-    client = await fresh_client(session)
-    files = await all_files(client)
+async def get_files(session: Session = Depends(require_session_and_extend)) -> dict:
+    client = await get_fresh_client(session)
+    files = await list_all_files(client)
     try:
-        unused = await rpc_all(client, "unused_files", ["bucket", "name"], {"files": files})
-        missing = await rpc_all(client, "missing_files", ["table_name", "row_id"], {"files": files})
+        unused = await call_rpc_paged(client, "unused_files", ["bucket", "name"], {"files": files})
+        missing = await call_rpc_paged(client, "missing_files", ["table_name", "row_id"], {"files": files})
     except (PostgrestAPIError, httpx.HTTPError) as error:
-        raise database_error(error) from None
+        raise translate_database_error(error) from None
     return {"unused": unused, "missing": missing}
 
 
-# Löscht über den Storage-Worker. Er löscht nur Dateien, die
-# unused_files(files) auch meldet.
 @router.post("/api/files/cleanup", dependencies=[Depends(require_own_origin)])
-async def post_files_cleanup(session: Session = Depends(current_session)) -> dict:
+async def post_files_cleanup(session: Session = Depends(require_session_and_extend)) -> dict:
+    """Löscht die ungenutzten Dateien über den Storage-Worker
+
+    Er löscht nur Dateien, die unused_files(files) auch meldet.
+    """
     removed = await remove_unused_files(session)
     return {"removed": removed}
 
 
-# ---------------------------------------------------------------------------
-# Prüfsummen nachtragen (aus dem Upload-Tool hierher umgezogen)
-# ---------------------------------------------------------------------------
+# Prüfsummen nachtragen
 
-def claim_backfill() -> bool:
-    """Reserviert den nächsten Durchgang. False, wenn schon einer läuft.
+@router.get("/api/checksums", dependencies=[Depends(require_session_without_extending)])
+async def get_sha256_backfill_progress() -> dict:
+    """Gibt eine Kopie vom Stand des Prüfsummen-Nachtrags zurück
+
+    Verlängert die Session nicht, die Website fragt das alle paar Sekunden ab.
+    """
+    return dict(sha256_backfill_progress)
+
+
+# Startet das Nachtragen fehlender Prüfsummen im Hintergrund. Läuft schon
+# eins, kommt einfach dessen Stand zurück.
+@router.post("/api/checksums", status_code=202, dependencies=[Depends(require_own_origin)])
+async def post_sha256_backfill(background_tasks: BackgroundTasks, session: Session = Depends(require_session_and_extend)) -> dict:
+    if claim_sha256_backfill():
+        background_tasks.add_task(backfill_missing_sha256, session)
+    return dict(sha256_backfill_progress)
+
+
+def claim_sha256_backfill() -> bool:
+    """Reserviert den nächsten Durchgang und gibt False zurück, wenn schon einer läuft
 
     Läuft vor der Antwort auf POST /api/checksums, damit die Website beim
     ersten Abfragen schon sieht, dass etwas läuft.
     """
-    if backfill_progress["running"]:
+    if sha256_backfill_progress["running"]:
         return False
-    backfill_progress.update(running=True, total=0, done=0, failed=0)
+    sha256_backfill_progress.update(running=True, total=0, done=0, failed=0)
     return True
 
 
 async def backfill_missing_sha256(session: Session) -> None:
-    """Trägt alle fehlenden Prüfsummen nach.
+    """Trägt alle fehlenden Prüfsummen nach, Datei für Datei, damit nie mehr als eine im Speicher liegt
 
-    Vorher muss claim_backfill() True geliefert haben. Läuft nach der Antwort
-    an den Browser, Datei für Datei, damit nie mehr als eine im Speicher liegt.
-    Fehlt eine Datei im Bucket, wird sie übersprungen und beim nächsten Durchgang
-    wieder versucht. Endet, wenn die Session vorbei ist. Fehler landen nur im Log.
+    Braucht vorher True von claim_sha256_backfill() und läuft nach der Antwort an den Browser. Fehlt eine Datei
+    im Bucket, kommt sie beim nächsten Durchgang wieder dran. Endet mit der Session, Fehler landen nur im Log.
     """
-    progress = backfill_progress
+    progress = sha256_backfill_progress
     try:
-        work = []
+        all_rows_without_sha256 = []
         for table, bucket in FILE_TABLES:
-            rows = await select_all(await fresh_client(session), table, "id, path, sha256", ["id"], missing_sha256)
-            work.extend((table, bucket, row) for row in rows)
-        progress["total"] = len(work)
-        for table, bucket, row in work:
-            if session.session_id not in sessions.sessions:
+            table_rows_without_sha256 = await select_all(
+                await get_fresh_client(session), table, "id, path, sha256", ["id"], filter_missing_sha256
+            )
+            all_rows_without_sha256.extend((table, bucket, row) for row in table_rows_without_sha256)
+        progress["total"] = len(all_rows_without_sha256)
+        for table, bucket, row in all_rows_without_sha256:
+            if session.session_id not in sessions.open_sessions:
                 logger.info("Prüfsummen nachtragen abgebrochen, Session vorbei")
                 return
             try:
-                await backfill_sha256(await fresh_client(session), table, bucket, row)
+                await backfill_sha256(await get_fresh_client(session), table, bucket, row)
             except (ApiError, PostgrestAPIError, httpx.HTTPError) as error:
                 if isinstance(error, ApiError) and error.code == "unauthorized":
                     raise
@@ -181,62 +200,51 @@ async def backfill_missing_sha256(session: Session) -> None:
             )
 
 
-# Verlängert die Session nicht, die Website fragt das alle paar Sekunden ab.
-@router.get("/api/checksums", dependencies=[Depends(existing_session)])
-async def get_checksum_progress() -> dict:
-    return dict(backfill_progress)
-
-
-# Startet das Nachtragen fehlender Prüfsummen im Hintergrund. Läuft schon
-# eins, kommt einfach dessen Stand zurück.
-@router.post("/api/checksums", status_code=202, dependencies=[Depends(require_own_origin)])
-async def post_checksums(background_tasks: BackgroundTasks, session: Session = Depends(current_session)) -> dict:
-    if claim_backfill():
-        background_tasks.add_task(backfill_missing_sha256, session)
-    return dict(backfill_progress)
-
-
-# ---------------------------------------------------------------------------
-# Speicher, Freigaben, Cron, Nachrichten
-# ---------------------------------------------------------------------------
+# Speicher
 
 @router.get("/api/storage")
-async def get_storage(session: Session = Depends(current_session)) -> dict:
-    client = await fresh_client(session)
-    files = await all_files(client)
+async def get_storage(session: Session = Depends(require_session_and_extend)) -> dict:
+    client = await get_fresh_client(session)
+    files = await list_all_files(client)
     try:
-        buckets = await rpc_rows(client, "storage_usage", {"files": files})
-        largest = await rpc_rows(client, "largest_files", {"files": files, "max_rows": LARGEST_FILES})
+        buckets = await call_rpc(client, "storage_usage", {"files": files})
+        largest = await call_rpc(client, "largest_files", {"files": files, "max_rows": MAXIMUM_LARGEST_FILES})
     except (PostgrestAPIError, httpx.HTTPError) as error:
-        raise database_error(error) from None
+        raise translate_database_error(error) from None
     return {"buckets": buckets, "largest": largest}
 
 
+# Freigaben
+
 @router.get("/api/releases")
-async def get_releases(session: Session = Depends(current_session)) -> dict:
-    client = await fresh_client(session)
+async def get_releases(session: Session = Depends(require_session_and_extend)) -> dict:
+    client = await get_fresh_client(session)
     try:
-        pending = await rpc_all(client, "pending_releases", ["release_at", "song_id"])
+        pending = await call_rpc_paged(client, "pending_releases", ["release_at", "song_id"])
     except (PostgrestAPIError, httpx.HTTPError) as error:
-        raise database_error(error) from None
+        raise translate_database_error(error) from None
     return {"pending": pending}
 
 
+# Cron
+
 @router.get("/api/cron")
-async def get_cron(session: Session = Depends(current_session)) -> dict:
-    client = await fresh_client(session)
+async def get_cron(session: Session = Depends(require_session_and_extend)) -> dict:
+    client = await get_fresh_client(session)
     try:
-        runs = await rpc_rows(client, "cron_runs", {"max_rows": CRON_RUNS})
+        runs = await call_rpc(client, "cron_runs", {"max_rows": MAXIMUM_CRON_RUNS})
     except (PostgrestAPIError, httpx.HTTPError) as error:
-        raise database_error(error) from None
+        raise translate_database_error(error) from None
     return {"runs": runs}
 
 
+# Nachrichten
+
 @router.get("/api/notifications")
-async def get_notifications(session: Session = Depends(current_session)) -> dict:
-    client = await fresh_client(session)
+async def get_notifications(session: Session = Depends(require_session_and_extend)) -> dict:
+    client = await get_fresh_client(session)
     try:
-        notifications = await rpc_rows(client, "notification_feed", {"max_rows": NOTIFICATIONS})
+        notifications = await call_rpc(client, "notification_feed", {"max_rows": MAXIMUM_NOTIFICATIONS})
     except (PostgrestAPIError, httpx.HTTPError) as error:
-        raise database_error(error) from None
+        raise translate_database_error(error) from None
     return {"notifications": notifications}

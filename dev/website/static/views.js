@@ -3,14 +3,15 @@
 // (Bereichswechsel), stoppen Timer, Beobachter und laufende Anfragen. Zusätzlich
 // gibt sie eine Aufräumfunktion zurück, die dasselbe tut.
 
-import { h, request, formatDate, formatBytes, renderMarkdown, confirmDialog, errorMessage, describeTime } from "./app.js";
-import { contentCheckNames, evaluateContent, findingKey } from "./content_checks.js";
+// Eigene Dateien
+import { createElement, describeError, describeTime, formatBytes, formatDate, renderMarkdown, request, showConfirmDialog } from "./app.js";
+import { computeFindingKey, contentCheckNames, evaluateContent } from "./content_checks.js";
 
-const svgNamespace = "http://www.w3.org/2000/svg";
-const checksumPollMs = 1500;
-const checksumRetryMs = 5000;
-const checksumMaxFailures = 3;
-const fileCheckAbortReasons = {
+const svgNamespace = "http://www.w3.org/2000/svg"; // Namespace für SVG-Elemente
+const backgroundJobPollMilliseconds = 1500; // Abstand der Abfragen während eines Hintergrund-Durchgangs
+const backgroundJobRetryMilliseconds = 5000; // Wartezeit nach einem Netzfehler beim Abfragen
+const maximumBackgroundJobFailures = 3; // Netzfehler in Folge, ab denen das Abfragen aufgibt
+const fileCheckAbortReasons = { // Abbruchgründe der Dateiprüfungen als deutscher Text
   session_ended: "Session vorbei",
   unauthorized: "Anmeldung abgelaufen",
   forbidden: "kein Admin",
@@ -19,14 +20,14 @@ const fileCheckAbortReasons = {
   cancelled: "Container beendet",
   unexpected: "unerwarteter Fehler, siehe Log",
 };
-const unusedHint = "Nur Upload-Tool-Dateien, älter als 1 Std.";
-const latencyRefreshMs = 60 * 1000;
-const ciRefreshMs = 60 * 1000;
-const commitPageSize = 50;
-const cronVisibleRuns = 6;
-const languageSlots = 7;
+const unusedFilesHint = "Nur Upload-Tool-Dateien, älter als 1 Std."; // Tooltip zu den unbenutzten Dateien
+const latencyRefreshMilliseconds = 60 * 1000; // Abstand zum Neuladen der Antwortzeiten
+const ciRefreshMilliseconds = 60 * 1000; // Abstand zum Nachsehen, solange ein CI-Lauf nicht fertig ist
+const commitPageSize = 50; // Commits pro nachgeladener Seite
+const defaultVisibleCronRunCount = 6; // Sichtbare Cron-Läufe, bevor die Höhe angeglichen ist
+const languageColorSlotCount = 7; // Sprachen mit eigener Farbe, der Rest landet in „Andere“
 
-const commitTypes = {
+const commitTypes = { // Commit-Arten nach Conventional Commits mit deutschem Namen
   feat: "Feature",
   fix: "Fix",
   docs: "Doku",
@@ -41,7 +42,7 @@ const commitTypes = {
   other: "Sonstige",
 };
 
-const integrityChecks = {
+const integrityChecks = { // Titel und Erklärung der Integritätsprüfungen aus der DB
   song_without_playback: {
     title: "Song ohne Playback",
     text: "Sichtbar, kein sichtbares Playback.",
@@ -116,7 +117,7 @@ const integrityChecks = {
   },
 };
 
-const contentChecks = {
+const contentChecks = { // Titel und Erklärung der Inhaltsprüfungen aus content_checks.js
   ambiguous_type_instrument: {
     title: "Mehrdeutiges Instrument im Zusatz",
     text: "Familie statt genaues Instrument, z. B. „Saxophon“.",
@@ -157,7 +158,7 @@ const contentChecks = {
   },
 };
 
-const fileChecks = {
+const fileChecks = { // Titel und Erklärung der Dateiprüfungen aus /api/file-checks
   sha256_mismatch: {
     title: "Prüfsumme weicht ab",
     text: "Datei in R2 passt nicht zur Prüfsumme der Zeile.",
@@ -172,14 +173,14 @@ const fileChecks = {
   },
 };
 
-const findingStates = {
+const findingStates = { // Chip-Art und Text je Freigabe-Zustand eines Funds
   visible: ["muted", () => "sichtbar"],
   coming: ["warn", (day) => `kommt mit Freigabe ${day}`],
   fixed: ["ok", () => "wird mit Freigabe behoben"],
   waiting: ["muted", (day) => `wartet bis ${day}`],
 };
 
-const tableNames = {
+const tableNames = { // Deutsche Namen der DB-Tabellen
   song: "Song",
   playback: "Playback",
   count_in: "Einzähler",
@@ -191,85 +192,48 @@ const tableNames = {
   part: "Stimme",
 };
 
-const timeFormat = new Intl.DateTimeFormat("de-DE", { hour: "2-digit", minute: "2-digit" });
-const dayFormat = new Intl.DateTimeFormat("de-DE", { weekday: "short", day: "2-digit", month: "2-digit" });
-const dayYearFormat = new Intl.DateTimeFormat("de-DE", { weekday: "short", day: "2-digit", month: "2-digit", year: "numeric" });
-const shortDayFormat = new Intl.DateTimeFormat("de-DE", { day: "2-digit", month: "2-digit" });
-const shortDateFormat = new Intl.DateTimeFormat("de-DE", { day: "2-digit", month: "2-digit", year: "numeric" });
-const monthFormat = new Intl.DateTimeFormat("de-DE", { month: "short" });
-const numberFormat = new Intl.NumberFormat("de-DE");
-const percentFormat = new Intl.NumberFormat("de-DE", { style: "percent", maximumFractionDigits: 1 });
+const timeFormat = new Intl.DateTimeFormat("de-DE", { hour: "2-digit", minute: "2-digit" }); // Uhrzeit wie 14:05
+const dayFormat = new Intl.DateTimeFormat("de-DE", { weekday: "short", day: "2-digit", month: "2-digit" }); // Tag mit Wochentag ohne Jahr
+const dayYearFormat = new Intl.DateTimeFormat("de-DE", { weekday: "short", day: "2-digit", month: "2-digit", year: "numeric" }); // Tag mit Wochentag und Jahr
+const shortDayFormat = new Intl.DateTimeFormat("de-DE", { day: "2-digit", month: "2-digit" }); // Tag und Monat ohne Wochentag und Jahr
+const shortDateFormat = new Intl.DateTimeFormat("de-DE", { day: "2-digit", month: "2-digit", year: "numeric" }); // Datum wie 04.12.2026
+const monthFormat = new Intl.DateTimeFormat("de-DE", { month: "short" }); // Kurzer Monatsname für Achsen
+const numberFormat = new Intl.NumberFormat("de-DE"); // Zahl mit deutschem Tausenderpunkt
+const percentFormat = new Intl.NumberFormat("de-DE", { style: "percent", maximumFractionDigits: 1 }); // Prozentwert mit höchstens einer Nachkommastelle
 
-let repoTab = "history";
+let selectedRepoTab = "history"; // Zuletzt gewählter Reiter im Repo, bleibt über Bereichswechsel
 
-// ---------------------------------------------------------------------------
 // Laden und Fehler
-// ---------------------------------------------------------------------------
 
 class ViewError extends Error {
   constructor(code, status = null) {
     super(code);
-    this.code = code;
-    this.status = status;
+    this.code = code; // Fehlercode wie in describeError
+    this.status = status; // HTTP-Status oder null
   }
 }
 
-function isSessionExpired(error) {
-  return error?.name === "SessionExpired" || error?.constructor?.name === "SessionExpired";
-}
-
-function normalizeError(error) {
-  if (isSessionExpired(error) || error instanceof ViewError || error?.name === "AbortError") return error;
-  if (typeof error?.code === "string") return new ViewError(error.code, error.status ?? null);
-  if (error instanceof TypeError) return new ViewError("network");
-  return new ViewError("unknown");
-}
-
-// request() aus app.js liefert die gelesenen Daten. Eine Response wird zur Sicherheit auch verstanden.
-async function load(path, life, options = {}) {
-  let result;
-  try {
-    result = await request(path, { ...options, signal: life.signal });
-  } catch (error) {
-    throw normalizeError(error);
-  }
-  if (typeof Response !== "undefined" && result instanceof Response) {
-    if (result.status === 204) return null;
-    let body = null;
-    try {
-      body = await result.json();
-    } catch {
-      body = null;
-    }
-    if (!result.ok) throw new ViewError(body?.error ?? "unknown", result.status);
-    return body;
-  }
-  return result ?? null;
-}
-
-function errorText(error) {
-  if (isSessionExpired(error)) return errorMessage("unauthorized");
-  return errorMessage(error?.code ?? "unknown");
-}
-
-function lifecycle(parentSignal = null) {
+function createLifecycle(parentSignal = null) {
   const cleanups = [];
-  const controller = new AbortController();
-  let alive = true;
+  const abortController = new AbortController();
+  let isAlive = true;
   const life = {
-    get alive() {
-      return alive;
+    /** Ob der Bereich noch offen ist */
+    get isAlive() {
+      return isAlive;
     },
+    /** Signal, das beim Aufräumen abbricht */
     get signal() {
-      return controller.signal;
+      return abortController.signal;
     },
-    onCleanup(cleanup) {
+    /** Merkt [cleanup] für dispose() vor */
+    addCleanup(cleanup) {
       cleanups.push(cleanup);
     },
     dispose() {
-      if (!alive) return;
-      alive = false;
-      controller.abort();
+      if (!isAlive) return;
+      isAlive = false;
+      abortController.abort();
       for (const cleanup of cleanups.splice(0).reverse()) {
         try {
           cleanup();
@@ -286,41 +250,25 @@ function lifecycle(parentSignal = null) {
   return life;
 }
 
+/** Ersetzt den Inhalt von [element] durch [children], null und false fallen weg */
 function fill(element, ...children) {
   element.replaceChildren(...children.flat(Infinity).filter((child) => child != null && child !== false));
 }
 
-function loadingView(text = "Lädt …") {
-  return h("p", { class: "loading", role: "status" }, text);
-}
-
-function errorView(error, retry) {
-  return h(
-    "div",
-    { class: "error-box", role: "alert" },
-    h("p", {}, errorText(error)),
-    retry ? h("button", { class: "button small", type: "button", onclick: retry }, "Erneut versuchen") : null,
-  );
-}
-
-function emptyView(title, text, action = null) {
-  return h("div", { class: "empty" }, h("p", { class: "view-empty-title" }, title), text ? h("p", { class: "muted" }, text) : null, action);
-}
-
 // Lädt in einen Platzhalter. Beim Neuladen bleibt der alte Inhalt gedimmt stehen.
 async function loadInto(slot, life, path, render) {
-  const hadContent = slot.childElementCount > 0 && !slot.querySelector(":scope > .loading, :scope > .error-box");
-  if (hadContent) slot.classList.add("view-refreshing");
-  else fill(slot, loadingView());
+  const hasPreviousContent = slot.childElementCount > 0 && !slot.querySelector(":scope > .loading, :scope > .error-box");
+  if (hasPreviousContent) slot.classList.add("view-refreshing");
+  else fill(slot, createLoadingView());
   slot.setAttribute("aria-busy", "true");
   try {
     const data = await load(path, life);
-    if (!life.alive) return null;
+    if (!life.isAlive) return null;
     fill(slot, render(data));
     return data;
   } catch (error) {
-    if (!life.alive) return null;
-    fill(slot, errorView(error, () => loadInto(slot, life, path, render)));
+    if (!life.isAlive) return null;
+    fill(slot, createErrorView(error, () => loadInto(slot, life, path, render)));
     return null;
   } finally {
     slot.classList.remove("view-refreshing");
@@ -328,71 +276,126 @@ async function loadInto(slot, life, path, render) {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Bausteine
-// ---------------------------------------------------------------------------
+// request() aus app.js liefert die gelesenen Daten. Eine Response wird zur Sicherheit auch verstanden.
+async function load(path, life, options = {}) {
+  let requestResult;
+  try {
+    requestResult = await request(path, { ...options, signal: life.signal });
+  } catch (error) {
+    throw normalizeError(error);
+  }
+  if (typeof Response !== "undefined" && requestResult instanceof Response) {
+    if (requestResult.status === 204) return null;
+    let body = null;
+    try {
+      body = await requestResult.json();
+    } catch {
+      body = null;
+    }
+    if (!requestResult.ok) throw new ViewError(body?.error ?? "unknown", requestResult.status);
+    return body;
+  }
+  return requestResult ?? null;
+}
 
-function panel({ title, actions = null, wide = false, className = "", headingLevel = 2 }, ...children) {
-  return h(
+function normalizeError(error) {
+  if (isSessionExpired(error) || error instanceof ViewError || error?.name === "AbortError") return error;
+  if (typeof error?.code === "string") return new ViewError(error.code, error.status ?? null);
+  if (error instanceof TypeError) return new ViewError("network");
+  return new ViewError("unknown");
+}
+
+/** Prüft, ob [error] ein SessionExpired aus app.js ist */
+function isSessionExpired(error) {
+  return error?.name === "SessionExpired" || error?.constructor?.name === "SessionExpired";
+}
+
+/** Erzeugt die Ladeanzeige mit [text] */
+function createLoadingView(text = "Lädt …") {
+  return createElement("p", { class: "loading", role: "status" }, text);
+}
+
+function createErrorView(error, onRetry) {
+  return createElement(
+    "div",
+    { class: "error-box", role: "alert" },
+    createElement("p", {}, describeViewError(error)),
+    onRetry ? createElement("button", { class: "button small", type: "button", onclick: onRetry }, "Erneut versuchen") : null,
+  );
+}
+
+/** Gibt den deutschen Fehlertext zu [error] zurück, eine abgelaufene Session zählt als unauthorized */
+function describeViewError(error) {
+  if (isSessionExpired(error)) return describeError("unauthorized");
+  return describeError(error?.code ?? "unknown");
+}
+
+/** Erzeugt den Leerzustand mit [title], optionalem [text] und optionaler [action] */
+function createEmptyView(title, text, action = null) {
+  return createElement("div", { class: "empty" }, createElement("p", { class: "view-empty-title" }, title), text ? createElement("p", { class: "muted" }, text) : null, action);
+}
+
+// Bausteine
+
+function createPanel({ title, actions = null, isWide = false, className = "", headingLevel = 2 }, ...children) {
+  return createElement(
     "section",
-    { class: `panel${wide ? " view-wide" : ""}${className ? ` ${className}` : ""}` },
-    h("div", { class: "panel-head" }, h(`h${headingLevel}`, {}, title), actions ? h("div", { class: "view-panel-actions" }, actions) : null),
+    { class: `panel${isWide ? " view-wide" : ""}${className ? ` ${className}` : ""}` },
+    createElement("div", { class: "panel-head" }, createElement(`h${headingLevel}`, {}, title), actions ? createElement("div", { class: "view-panel-actions" }, actions) : null),
     ...children,
   );
 }
 
-// Zwei Panels gleicher Breite über die ganze Zeile, damit das Raster nie halb leer bleibt
-function pair(...panels) {
-  return h("div", { class: "view-pair" }, ...panels);
+/**
+ * Erzeugt die Seitenüberschrift nur für Screenreader
+ * Der Bereich steht schon in der Navigation.
+ */
+function createPageTitle(title) {
+  return createElement("h1", { class: "visually-hidden" }, title);
 }
 
-// Höhe eines Panels ohne Streckung: Oberkante bis Ende des letzten Inhalts plus Innenabstand unten
-function naturalPanelHeight(element) {
-  const last = element.lastElementChild;
-  if (!last) return element.getBoundingClientRect().height;
-  const style = getComputedStyle(element);
-  return last.getBoundingClientRect().bottom - element.getBoundingClientRect().top + parseFloat(style.paddingBottom) + parseFloat(style.borderBottomWidth);
-}
-
-// Der Bereich steht schon in der Navigation, der Titel ist nur für Screenreader da
-function pageTitle(title) {
-  return h("h1", { class: "visually-hidden" }, title);
-}
-
-function statusChip(kind, label) {
+/** Erzeugt einen Status-Chip mit Symbol für [kind] (ok, error, warn, muted) */
+function createStatusChip(kind, label) {
   const symbols = { ok: "✓", error: "✕", warn: "!", muted: "•" };
-  return h("span", { class: `chip ${kind}` }, h("span", { class: "view-chip-symbol", "aria-hidden": "true" }, symbols[kind] ?? "•"), label);
+  return createElement("span", { class: `chip ${kind}` }, createElement("span", { class: "view-chip-symbol", "aria-hidden": "true" }, symbols[kind] ?? "•"), label);
 }
 
-function findingStateChip(state) {
-  if (!state) return h("span", { class: "muted" }, "–");
-  const date = parseDate(state.release_at);
-  const [kind, text] = findingStates[state.kind] ?? ["muted", () => state.kind];
-  return h("span", { class: `chip ${kind}`, title: date ? formatDate(date) : null }, text(date ? shortDateFormat.format(date) : ""));
-}
-
-function table(headers, rows, className = "") {
-  return h(
+function createTable(headers, rows, className = "") {
+  return createElement(
     "div",
     { class: "view-table-scroll" },
-    h(
+    createElement(
       "table",
       { class: `table${className ? ` ${className}` : ""}` },
-      h("thead", {}, h("tr", {}, headers.map((header) => h("th", { scope: "col", class: header.numeric ? "view-numeric" : null }, header.label ?? header)))),
-      h("tbody", {}, rows),
+      createElement("thead", {}, createElement("tr", {}, headers.map((header) => createElement("th", { scope: "col", class: header.isNumeric ? "view-numeric" : null }, header.label ?? header)))),
+      createElement("tbody", {}, rows),
     ),
   );
 }
 
-function cell(content, { numeric = false, mono = false, className = "" } = {}) {
-  const classes = [numeric ? "view-numeric" : "", mono ? "mono" : "", className].filter(Boolean).join(" ");
-  return h("td", { class: classes || null }, content);
+/** Erzeugt eine Tabellenzelle, rechtsbündig mit [isNumeric], in Festbreitenschrift mit [isMonospace] */
+function createCell(content, { isNumeric = false, isMonospace = false, className = "" } = {}) {
+  const classes = [isNumeric ? "view-numeric" : "", isMonospace ? "mono" : "", className].filter(Boolean).join(" ");
+  return createElement("td", { class: classes || null }, content);
 }
 
-function timeElement(iso, { relative = true } = {}) {
+/** Erzeugt eine Kachel mit [label] als Begriff und [value] als Wert */
+function createTile(label, value) {
+  return createElement("div", { class: "view-tile" }, createElement("dt", {}, label), createElement("dd", {}, value));
+}
+
+/**
+ * Erzeugt eine Kachelreihe ohne halb leere letzte Reihe
+ * Die Spaltenzahl teilt die Kachelzahl (über Container-Abfragen in views.css).
+ */
+function createTileRow(tiles) {
+  return createElement("div", { class: "view-tiles-host" }, createElement("dl", { class: `view-tiles view-tiles-${tiles.length}` }, tiles));
+}
+
+function createTimeElement(iso, { isRelative = true } = {}) {
   const date = parseDate(iso);
-  if (!date) return h("span", { class: "muted" }, "–");
-  return h("time", { datetime: date.toISOString(), title: formatDate(iso) }, relative ? describeTime(iso) : formatDate(iso));
+  if (!date) return createElement("span", { class: "muted" }, "–");
+  return createElement("time", { datetime: date.toISOString(), title: formatDate(iso) }, isRelative ? describeTime(iso) : formatDate(iso));
 }
 
 function parseDate(iso) {
@@ -401,91 +404,58 @@ function parseDate(iso) {
   return Number.isNaN(date.getTime()) ? null : date;
 }
 
-function durationText(startIso, endIso) {
-  const start = parseDate(startIso);
-  const end = parseDate(endIso);
-  if (!start || !end) return "–";
-  const seconds = Math.max(0, Math.round((end - start) / 1000));
+function formatDuration(startIso, endIso) {
+  const startDate = parseDate(startIso);
+  const endDate = parseDate(endIso);
+  if (!startDate || !endDate) return "–";
+  const seconds = Math.max(0, Math.round((endDate - startDate) / 1000));
   if (seconds < 1) return "< 1 s";
   if (seconds < 60) return `${seconds} s`;
   const minutes = Math.floor(seconds / 60);
   return `${minutes} min ${String(seconds % 60).padStart(2, "0")} s`;
 }
 
-function dayKey(date) {
-  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
-}
-
-function dayTitle(date) {
-  const today = new Date();
-  const yesterday = new Date(today);
-  yesterday.setDate(today.getDate() - 1);
-  if (dayKey(date) === dayKey(today)) return "Heute";
-  if (dayKey(date) === dayKey(yesterday)) return "Gestern";
-  return (date.getFullYear() === today.getFullYear() ? dayFormat : dayYearFormat).format(date);
-}
-
-function groupByDay(items, dateOf) {
+function groupByDay(entries, readDate) {
   const groups = [];
-  for (const item of items) {
-    const date = parseDate(dateOf(item));
-    const key = date ? dayKey(date) : "unknown";
+  for (const entry of entries) {
+    const date = parseDate(readDate(entry));
+    const dayKey = date ? formatDayKey(date) : "unknown";
     let group = groups.at(-1);
-    if (!group || group.key !== key) {
-      group = { key, title: date ? dayTitle(date) : "Ohne Datum", items: [] };
+    if (!group || group.key !== dayKey) {
+      group = { key: dayKey, title: date ? formatDayTitle(date) : "Ohne Datum", entries: [] };
       groups.push(group);
     }
-    group.items.push(item);
+    group.entries.push(entry);
   }
   return groups;
 }
 
-function plural(count, one, many) {
-  return `${numberFormat.format(count)} ${count === 1 ? one : many}`;
+function formatDayTitle(date) {
+  const today = new Date();
+  const yesterday = new Date(today);
+  yesterday.setDate(today.getDate() - 1);
+  if (formatDayKey(date) === formatDayKey(today)) return "Heute";
+  if (formatDayKey(date) === formatDayKey(yesterday)) return "Gestern";
+  return (date.getFullYear() === today.getFullYear() ? dayFormat : dayYearFormat).format(date);
 }
 
-function safeExternalUrl(url, allowedPrefix) {
-  return typeof url === "string" && url.startsWith(allowedPrefix) ? url : null;
+/** Gibt den Tag von [date] in Ortszeit als JJJJ-MM-TT zurück */
+function formatDayKey(date) {
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
 }
 
-function subTabs(tabs, current, onSelect, label) {
-  const buttons = tabs.map(([id, title]) =>
-    h(
-      "button",
-      {
-        class: "tab view-tab",
-        type: "button",
-        role: "tab",
-        id: `view-tab-${id}`,
-        "aria-selected": id === current ? "true" : "false",
-        tabindex: id === current ? "0" : "-1",
-        onclick: () => onSelect(id),
-      },
-      title,
-    ),
-  );
-  const list = h("div", { class: "tabs view-tabs", role: "tablist", "aria-label": label }, buttons);
-  list.addEventListener("keydown", (event) => {
-    const index = tabs.findIndex(([id]) => id === current);
-    const step = { ArrowRight: 1, ArrowLeft: -1 }[event.key];
-    if (step == null) return;
-    event.preventDefault();
-    const next = tabs[(index + step + tabs.length) % tabs.length][0];
-    onSelect(next);
-    list.querySelector(`#view-tab-${next}`)?.focus();
-  });
-  return list;
+/** Gibt [count] mit Einzahl- oder Mehrzahlwort zurück, z. B. „3 Dateien“ */
+function formatPlural(count, singular, plural) {
+  return `${numberFormat.format(count)} ${count === 1 ? singular : plural}`;
 }
 
-// ---------------------------------------------------------------------------
-// Diagramme (SVG, ohne Bibliothek)
-// ---------------------------------------------------------------------------
+// Diagramme
 
-function svg(tag, attributes = {}, ...children) {
+function createSvgElement(tag, attributes = {}, ...children) {
   const element = document.createElementNS(svgNamespace, tag);
-  for (const [key, value] of Object.entries(attributes)) {
+  for (const [name, value] of Object.entries(attributes)) {
     if (value == null || value === false) continue;
-    element.setAttribute(key, String(value));
+    element.setAttribute(name, String(value));
   }
   for (const child of children.flat(Infinity)) {
     if (child == null || child === false) continue;
@@ -494,19 +464,476 @@ function svg(tag, attributes = {}, ...children) {
   return element;
 }
 
-function niceTicks(maximum, count = 4) {
+function computeNiceTicks(maximum, tickCount = 4) {
   if (!(maximum > 0)) return [0, 1];
-  const rough = maximum / count;
-  const magnitude = 10 ** Math.floor(Math.log10(rough));
-  const step = [1, 2, 2.5, 5, 10].map((factor) => factor * magnitude).find((candidate) => candidate >= rough) ?? 10 * magnitude;
+  const roughStep = maximum / tickCount;
+  const magnitude = 10 ** Math.floor(Math.log10(roughStep));
+  const step = [1, 2, 2.5, 5, 10].map((factor) => factor * magnitude).find((candidate) => candidate >= roughStep) ?? 10 * magnitude;
   const ticks = [];
-  for (let value = 0; value <= maximum + step * 0.001; value += step) ticks.push(Math.round(value * 1000) / 1000);
+  for (let tickValue = 0; tickValue <= maximum + step * 0.001; tickValue += step) ticks.push(Math.round(tickValue * 1000) / 1000);
   if (ticks.at(-1) < maximum) ticks.push(ticks.at(-1) + step);
   return ticks;
 }
 
+function createTooltipLayer(frame) {
+  const tooltip = createElement("div", { class: "viz-tooltip", role: "status", "aria-live": "polite", hidden: true });
+  frame.append(tooltip);
+  return {
+    show(x, y, tooltipRows) {
+      fill(
+        tooltip,
+        tooltipRows.map((row) =>
+          createElement(
+            "div",
+            { class: "viz-tooltip-row" },
+            row.keyClass ? createElement("span", { class: `viz-key ${row.keyClass}`, "aria-hidden": "true" }) : null,
+            createElement("strong", {}, row.primaryText),
+            row.label ? createElement("span", { class: "viz-tooltip-label" }, row.label) : null,
+          ),
+        ),
+      );
+      tooltip.hidden = false;
+      const frameWidth = frame.clientWidth;
+      const tooltipWidth = tooltip.offsetWidth;
+      // Rechts vom Punkt, wenn Platz ist, sonst links davon
+      const left = x + 12 + tooltipWidth <= frameWidth - 8 ? x + 12 : x - tooltipWidth - 12;
+      tooltip.style.left = `${Math.max(8, left)}px`;
+      tooltip.style.top = `${Math.max(4, y - tooltip.offsetHeight - 8)}px`;
+    },
+    /** Blendet den Tooltip aus */
+    hide() {
+      tooltip.hidden = true;
+    },
+  };
+}
+
+// Ein Tab-Halt pro Diagramm: Zeiger und Pfeiltasten wählen einen Datenpunkt
+function attachIndexedPointer(overlay, count, findIndexAt, onSelect, onLeave) {
+  let selectedIndex = null;
+  /** Wählt [index], begrenzt auf die vorhandenen Datenpunkte */
+  const selectIndex = (index) => {
+    selectedIndex = Math.max(0, Math.min(count - 1, index));
+    onSelect(selectedIndex);
+  };
+  overlay.addEventListener("pointermove", (event) => {
+    const overlayBox = overlay.getBoundingClientRect();
+    selectIndex(findIndexAt(event.clientX - overlayBox.left));
+  });
+  overlay.addEventListener("pointerleave", () => {
+    if (document.activeElement !== overlay) onLeave();
+  });
+  overlay.addEventListener("focus", () => selectIndex(selectedIndex ?? count - 1));
+  overlay.addEventListener("blur", onLeave);
+  overlay.addEventListener("keydown", (event) => {
+    const steps = { ArrowRight: 1, ArrowLeft: -1, PageUp: -10, PageDown: 10 };
+    if (event.key === "Home") selectIndex(0);
+    else if (event.key === "End") selectIndex(count - 1);
+    else if (event.key in steps) selectIndex((selectedIndex ?? count - 1) + steps[event.key]);
+    else if (event.key === "Escape") return onLeave();
+    else return;
+    event.preventDefault();
+  });
+}
+
+// Zeichnet neu, wenn sich die Breite ändert
+function createResponsiveChart(frame, life, draw) {
+  let lastWidth = 0;
+  let animationFrameId = 0;
+  const redraw = () => {
+    const width = Math.round(frame.clientWidth);
+    if (!width || width === lastWidth) return;
+    lastWidth = width;
+    draw(width);
+  };
+  const resizeObserver = new ResizeObserver(() => {
+    cancelAnimationFrame(animationFrameId);
+    animationFrameId = requestAnimationFrame(redraw);
+  });
+  resizeObserver.observe(frame);
+  life.addCleanup(() => {
+    resizeObserver.disconnect();
+    cancelAnimationFrame(animationFrameId);
+  });
+  requestAnimationFrame(redraw);
+  return {
+    /** Zeichnet sofort neu, auch bei gleicher Breite */
+    forceRedraw() {
+      lastWidth = 0;
+      redraw();
+    },
+  };
+}
+
+// Repo
+
+export function renderRepo(container, { signal } = {}) {
+  const life = createLifecycle(signal);
+  let tabLife = null;
+  const body = createElement("div", { class: "repo-body", role: "tabpanel" });
+  const tabs = [
+    ["history", "Verlauf"],
+    ["stats", "Statistik"],
+    ["readme", "README"],
+    ["ci", "GitHub"],
+  ];
+  const tabSlot = createElement("div", {});
+
+  const showTab = (id) => {
+    selectedRepoTab = id;
+    tabLife?.dispose();
+    tabLife = createLifecycle();
+    fill(tabSlot, createSubTabs(tabs, id, showTab, "Repo-Bereiche"));
+    body.setAttribute("aria-labelledby", `view-tab-${id}`);
+    const tabRenderers = { history: renderHistoryTab, stats: renderStatisticsTab, readme: renderReadmeTab, ci: renderCiTab };
+    (tabRenderers[id] ?? renderHistoryTab)(body, tabLife);
+  };
+
+  fill(container, createElement("div", { class: "page repo-page" }, createPageTitle("Repo"), tabSlot, body));
+  showTab(tabs.some(([id]) => id === selectedRepoTab) ? selectedRepoTab : "history");
+  life.addCleanup(() => tabLife?.dispose());
+  return () => life.dispose();
+}
+
+function createSubTabs(tabs, selectedId, onSelect, label) {
+  const buttons = tabs.map(([id, title]) =>
+    createElement(
+      "button",
+      {
+        class: "tab view-tab",
+        type: "button",
+        role: "tab",
+        id: `view-tab-${id}`,
+        "aria-selected": id === selectedId ? "true" : "false",
+        tabindex: id === selectedId ? "0" : "-1",
+        onclick: () => onSelect(id),
+      },
+      title,
+    ),
+  );
+  const tabList = createElement("div", { class: "tabs view-tabs", role: "tablist", "aria-label": label }, buttons);
+  tabList.addEventListener("keydown", (event) => {
+    const index = tabs.findIndex(([id]) => id === selectedId);
+    const step = { ArrowRight: 1, ArrowLeft: -1 }[event.key];
+    if (step == null) return;
+    event.preventDefault();
+    const nextId = tabs[(index + step + tabs.length) % tabs.length][0];
+    onSelect(nextId);
+    tabList.querySelector(`#view-tab-${nextId}`)?.focus();
+  });
+  return tabList;
+}
+
+function renderHistoryTab(body, life) {
+  const historyState = { commits: [], total: 0, head: null, fetchedAt: null, isLoading: false, error: null };
+  const summaryLine = createElement("p", { class: "muted repo-meta" });
+  const timelineSlot = createElement("div", { class: "repo-timeline-wrap" });
+  const footer = createElement("div", { class: "repo-more" });
+  fill(body, createPanel({ title: "Commits", actions: summaryLine, isWide: true }, timelineSlot, footer));
+
+  const drawHistory = () => {
+    fill(
+      summaryLine,
+      historyState.total ? `${formatPlural(historyState.total, "Commit", "Commits")} · ` : null,
+      "gepullt ",
+      historyState.fetchedAt ? createTimeElement(historyState.fetchedAt) : createElement("span", {}, "unbekannt"),
+    );
+    if (!historyState.commits.length) {
+      fill(timelineSlot, historyState.isLoading ? createLoadingView() : historyState.error ? createErrorView(historyState.error, () => loadPage(true)) : createEmptyView("Noch keine Commits", null));
+    } else {
+      const authorCounts = new Map();
+      for (const commit of historyState.commits) authorCounts.set(commit.author, (authorCounts.get(commit.author) ?? 0) + 1);
+      const mainAuthor = authorCounts.size > 1 ? [...authorCounts].sort((left, right) => right[1] - left[1])[0][0] : null;
+      fill(
+        timelineSlot,
+        createElement(
+          "ol",
+          { class: "repo-timeline" },
+          groupByDay(historyState.commits, (commit) => commit.date).map((group) =>
+            createElement(
+              "li",
+              { class: "repo-day" },
+              createElement("h3", { class: "repo-day-title" }, group.title),
+              createElement("ol", { class: "repo-commits" }, group.entries.map((commit) => createCommitItem(commit, mainAuthor))),
+            ),
+          ),
+        ),
+      );
+    }
+    const hasMore = historyState.commits.length < historyState.total;
+    fill(
+      footer,
+      historyState.commits.length && historyState.error ? createErrorView(historyState.error, () => loadPage(false)) : null,
+      hasMore
+        ? createElement(
+            "button",
+            { class: "button", type: "button", disabled: historyState.isLoading, onclick: () => loadPage(false) },
+            historyState.isLoading ? "Lädt …" : `Mehr laden (${numberFormat.format(historyState.total - historyState.commits.length)})`,
+          )
+        : null,
+    );
+  };
+
+  const loadPage = async (isReload) => {
+    if (historyState.isLoading) return;
+    historyState.isLoading = true;
+    historyState.error = null;
+    if (isReload) timelineSlot.classList.add("view-refreshing");
+    drawHistory();
+    try {
+      const skip = isReload ? 0 : historyState.commits.length;
+      const page = await load(`/api/git/commits?skip=${skip}&limit=${commitPageSize}`, life);
+      if (!life.isAlive) return;
+      const commits = page?.commits ?? [];
+      // Hat sich HEAD zwischendurch geändert, passt die Seite nicht mehr an die alte Liste
+      if (!isReload && historyState.head && page?.head !== historyState.head) {
+        historyState.isLoading = false;
+        return loadPage(true);
+      }
+      historyState.commits = isReload ? commits : historyState.commits.concat(commits);
+      historyState.total = page?.total ?? historyState.commits.length;
+      historyState.head = page?.head ?? null;
+      historyState.fetchedAt = page?.fetched_at ?? null;
+    } catch (error) {
+      if (!life.isAlive) return;
+      historyState.error = error;
+    } finally {
+      historyState.isLoading = false;
+      timelineSlot.classList.remove("view-refreshing");
+    }
+    if (life.isAlive) drawHistory();
+  };
+
+  loadPage(true);
+}
+
+// Der Autor steht nur in der Zeile, wenn er nicht der häufigste ist
+function createCommitItem(commit, mainAuthor) {
+  const shouldShowAuthor = mainAuthor != null && commit.author !== mainAuthor;
+  const subject = parseCommitSubject(commit.subject);
+  return createElement(
+    "li",
+    { class: "repo-commit" },
+    createElement("span", { class: "repo-dot", "aria-hidden": "true" }),
+    createElement(
+      "div",
+      { class: "repo-commit-main" },
+      createElement(
+        "p",
+        { class: "repo-commit-subject" },
+        subject.type ? createElement("span", { class: `chip repo-type repo-type-${subject.type}` }, commitTypes[subject.type]) : null,
+        subject.scope ? createElement("span", { class: "repo-scope muted" }, subject.scope) : null,
+        subject.isBreaking ? createElement("span", { class: "chip warn" }, "Bruch") : null,
+        createElement("span", {}, subject.text),
+      ),
+      createElement(
+        "p",
+        { class: "repo-commit-meta muted" },
+        shouldShowAuthor ? createElement("span", { class: "repo-author" }, commit.author) : null,
+        createElement("span", { class: "mono repo-hash", title: commit.hash }, commit.short ?? String(commit.hash ?? "").slice(0, 7)),
+        createElement("span", { class: "repo-clock" }, createClockElement(commit.date)),
+        createElement("span", { class: "repo-files" }, commit.files != null ? formatPlural(commit.files, "Datei", "Dateien") : ""),
+        createElement(
+          "span",
+          { class: "mono repo-diff", "aria-label": `${commit.insertions ?? 0} Zeilen hinzu, ${commit.deletions ?? 0} Zeilen entfernt` },
+          createElement("span", { class: "repo-added" }, `+${numberFormat.format(commit.insertions ?? 0)}`),
+          " ",
+          createElement("span", { class: "repo-removed" }, `−${numberFormat.format(commit.deletions ?? 0)}`),
+        ),
+      ),
+      commit.body?.trim() ? createElement("details", { class: "repo-commit-body" }, createElement("summary", {}, "Beschreibung"), createElement("p", {}, commit.body.trim())) : null,
+    ),
+  );
+}
+
+function parseCommitSubject(subject) {
+  const match = /^(\w+)(?:\(([^)]*)\))?(!)?:\s*(.*)$/.exec(subject ?? "");
+  if (!match) return { type: null, scope: null, isBreaking: false, text: subject ?? "" };
+  const commitType = match[1].toLowerCase();
+  return { type: commitTypes[commitType] ? commitType : null, scope: match[2] || null, isBreaking: Boolean(match[3]), text: match[4] || subject };
+}
+
+function createClockElement(iso) {
+  const date = parseDate(iso);
+  if (!date) return createElement("span", { class: "muted" }, "–");
+  return createElement("time", { datetime: date.toISOString(), title: formatDate(iso) }, timeFormat.format(date));
+}
+
+function renderStatisticsTab(body, life) {
+  const slot = createElement("div", {});
+  fill(body, slot);
+
+  const drawStatistics = (statistics) => {
+    const totalLines = (statistics.languages ?? []).reduce((sum, languageEntry) => sum + languageEntry.lines, 0);
+    const totalFiles = (statistics.languages ?? []).reduce((sum, languageEntry) => sum + languageEntry.files, 0);
+    const authors = [...(statistics.authors ?? [])].sort((left, right) => right.commits - left.commits);
+    const authorText = authors.map((author) => `${author.name} ${numberFormat.format(author.commits)}`).join(" · ");
+    // Autoren als sechste Kachel statt eines fast leeren eigenen Panels: 6 Kacheln teilen sich sauber in 6, 3 oder 2 Spalten
+    const tiles = createTileRow([
+      createTile("Commits", numberFormat.format(statistics.total_commits ?? 0)),
+      createTile("Zeilen", numberFormat.format(totalLines)),
+      createTile("Dateien", numberFormat.format(totalFiles)),
+      createTile("Erster Commit", parseDate(statistics.first_commit_at) ? shortDateFormat.format(parseDate(statistics.first_commit_at)) : "–"),
+      createTile("Letzter Commit", describeTime(statistics.last_commit_at)),
+      createTile("Autoren", createElement("span", { title: authorText }, numberFormat.format(authors.length), authors.length ? createElement("small", { class: "muted view-tile-detail" }, authorText) : null)),
+    ]);
+    const weeks = statistics.weeks ?? [];
+    const commitTypeCounts = [...(statistics.types ?? [])].sort((left, right) => right.commits - left.commits);
+    const hotFiles = statistics.hot_files ?? [];
+    return createElement(
+      "div",
+      { class: "grid" },
+      createElement("div", { class: "view-wide" }, tiles),
+      createPanel(
+        { title: "Commits pro Woche", isWide: true },
+        weeks.some((week) => week.commits > 0) ? createWeekChart(weeks, life) : createEmptyView("Keine Commits im letzten Jahr", null),
+      ),
+      // Ähnlich hohe Panels nebeneinander, die Liste füllt die Höhe ihres Panels
+      createPanelPair(
+        createPanel({ title: "Zeilen nach Sprache" }, statistics.languages?.length ? createLanguageChart(statistics.languages) : createEmptyView("Keine Dateien", null)),
+        createPanel(
+          { title: "Commit-Arten" },
+          commitTypeCounts.length
+            ? createBarList(commitTypeCounts, {
+                readLabel: (commitTypeCount) => commitTypes[commitTypeCount.type] ?? commitTypeCount.type,
+                readValue: (commitTypeCount) => commitTypeCount.commits,
+                formatValue: (commitTypeCount) => numberFormat.format(commitTypeCount.commits),
+                shouldFill: true,
+              })
+            : createEmptyView("Keine Commits", null),
+        ),
+      ),
+      createPanel(
+        { title: "Meistgeändert (90 Tage)", isWide: true },
+        hotFiles.length
+          ? createBarList(hotFiles, {
+              readLabel: (hotFile) => hotFile.path,
+              readValue: (hotFile) => hotFile.changes,
+              formatValue: (hotFile) => numberFormat.format(hotFile.changes),
+              isMonospace: true,
+              className: "viz-barlist-paths",
+            })
+          : createEmptyView("Keine Änderungen", null),
+      ),
+    );
+  };
+
+  loadInto(slot, life, "/api/git/stats", drawStatistics);
+}
+
+function createWeekChart(allWeeks, life) {
+  // Wochen vor dem ersten Commit wären nur leere Fläche
+  const firstActiveIndex = allWeeks.findIndex((week) => week.commits > 0);
+  const weeks = firstActiveIndex > 0 ? allWeeks.slice(firstActiveIndex) : allWeeks;
+  const frame = createElement("div", { class: "viz-frame" });
+  const chartSlot = createElement("div", {});
+  frame.append(chartSlot);
+  const tooltip = createTooltipLayer(frame);
+  const totalCommits = weeks.reduce((sum, week) => sum + week.commits, 0);
+
+  createResponsiveChart(frame, life, (width) => {
+    const height = 200;
+    const margin = { top: 12, right: 8, bottom: 26, left: 32 };
+    const plotWidth = Math.max(10, width - margin.left - margin.right);
+    const plotHeight = height - margin.top - margin.bottom;
+    const ticks = computeNiceTicks(Math.max(1, ...weeks.map((week) => week.commits)), 4);
+    const maximum = ticks.at(-1);
+    const bandWidth = plotWidth / Math.max(1, weeks.length);
+    const barWidth = Math.max(1, Math.min(24, bandWidth - 2));
+    /** Rechnet eine Commit-Zahl in die y-Koordinate um */
+    const computeY = (commitCount) => margin.top + plotHeight - (commitCount / maximum) * plotHeight;
+
+    const grid = ticks.map((tick) =>
+      createSvgElement(
+        "g",
+        {},
+        createSvgElement("line", { class: tick === 0 ? "viz-baseline" : "viz-grid", x1: margin.left, x2: width - margin.right, y1: computeY(tick), y2: computeY(tick) }),
+        createSvgElement("text", { class: "viz-axis-label", x: margin.left - 6, y: computeY(tick), "text-anchor": "end", "dominant-baseline": "middle" }, numberFormat.format(tick)),
+      ),
+    );
+
+    // Monatsnamen nur mit genug Abstand, sonst überlappen sie auf schmalen Bildschirmen
+    const monthLabels = [];
+    const minimumLabelGap = 34;
+    let lastMonth = null;
+    let lastLabelX = -Infinity;
+    weeks.forEach((week, index) => {
+      const weekStart = parseDate(week.week_start);
+      if (!weekStart) return;
+      const month = weekStart.getMonth();
+      if (month !== lastMonth) {
+        const x = margin.left + bandWidth * index;
+        if (lastMonth !== null && x - lastLabelX >= minimumLabelGap && x <= width - margin.right - 20) {
+          monthLabels.push(createSvgElement("text", { class: "viz-axis-label", x, y: height - 8, "text-anchor": "start" }, monthFormat.format(weekStart)));
+          lastLabelX = x;
+        }
+        lastMonth = month;
+      }
+    });
+
+    const bars = weeks.map((week, index) => {
+      const x = margin.left + bandWidth * index + (bandWidth - barWidth) / 2;
+      const top = computeY(week.commits);
+      return createSvgElement("path", { class: "viz-bar", d: buildColumnPath(x, top, barWidth, margin.top + plotHeight - top), "data-index": index });
+    });
+
+    const highlight = createSvgElement("rect", { class: "viz-band-highlight", x: 0, y: margin.top, width: bandWidth, height: plotHeight, visibility: "hidden" });
+    const overlay = createSvgElement("rect", {
+      class: "viz-overlay",
+      x: margin.left,
+      y: margin.top,
+      width: plotWidth,
+      height: plotHeight,
+      tabindex: "0",
+      role: "img",
+      "aria-label": `Commits pro Woche, ${weeks.length} Wochen, zusammen ${totalCommits}. Pfeiltasten wählen eine Woche.`,
+    });
+    const chart = createSvgElement(
+      "svg",
+      { class: "viz-svg", width, height, viewBox: `0 0 ${width} ${height}` },
+      grid,
+      highlight,
+      bars,
+      monthLabels,
+      overlay,
+    );
+    fill(chartSlot, chart);
+
+    attachIndexedPointer(
+      overlay,
+      weeks.length,
+      (x) => Math.floor(x / bandWidth),
+      (index) => {
+        const week = weeks[index];
+        const weekStart = parseDate(week.week_start);
+        highlight.setAttribute("x", String(margin.left + bandWidth * index));
+        highlight.setAttribute("visibility", "visible");
+        tooltip.show(margin.left + bandWidth * index + bandWidth / 2, computeY(week.commits), [
+          { primaryText: formatPlural(week.commits, "Commit", "Commits"), label: weekStart ? `Woche ab ${shortDayFormat.format(weekStart)}` : "" },
+        ]);
+      },
+      () => {
+        highlight.setAttribute("visibility", "hidden");
+        tooltip.hide();
+      },
+    );
+  });
+
+  const tableView = createElement(
+    "details",
+    { class: "viz-table-toggle" },
+    createElement("summary", {}, "Als Tabelle"),
+    createTable(
+      ["Woche ab", { label: "Commits", isNumeric: true }],
+      [...weeks].reverse().map((week) =>
+        createElement("tr", {}, createCell(parseDate(week.week_start) ? shortDayFormat.format(parseDate(week.week_start)) : "–"), createCell(numberFormat.format(week.commits), { isNumeric: true })),
+      ),
+    ),
+  );
+  return [frame, tableView];
+}
+
 // Säule mit 4 px runder Oberkante, unten eckig auf der Grundlinie
-function columnPath(x, y, width, height) {
+function buildColumnPath(x, y, width, height) {
   if (height <= 0) return "";
   const radius = Math.min(4, height, width / 2);
   return [
@@ -520,594 +947,164 @@ function columnPath(x, y, width, height) {
   ].join(" ");
 }
 
-function tooltipLayer(frame) {
-  const tooltip = h("div", { class: "viz-tooltip", role: "status", "aria-live": "polite", hidden: true });
-  frame.append(tooltip);
-  return {
-    show(x, y, rows) {
-      fill(
-        tooltip,
-        rows.map((row) =>
-          h(
-            "div",
-            { class: "viz-tooltip-row" },
-            row.key ? h("span", { class: `viz-key ${row.key}`, "aria-hidden": "true" }) : null,
-            h("strong", {}, row.value),
-            row.label ? h("span", { class: "viz-tooltip-label" }, row.label) : null,
-          ),
-        ),
-      );
-      tooltip.hidden = false;
-      const frameWidth = frame.clientWidth;
-      const width = tooltip.offsetWidth;
-      // Rechts vom Punkt, wenn Platz ist, sonst links davon
-      const left = x + 12 + width <= frameWidth - 8 ? x + 12 : x - width - 12;
-      tooltip.style.left = `${Math.max(8, left)}px`;
-      tooltip.style.top = `${Math.max(4, y - tooltip.offsetHeight - 8)}px`;
-    },
-    hide() {
-      tooltip.hidden = true;
-    },
-  };
+/** Stellt zwei Panels gleich breit über die ganze Zeile, damit das Raster nie halb leer bleibt */
+function createPanelPair(...panels) {
+  return createElement("div", { class: "view-pair" }, ...panels);
 }
 
-// Ein Tab-Halt pro Diagramm: Zeiger und Pfeiltasten wählen einen Datenpunkt
-function indexedPointer(overlay, count, indexAt, onSelect, onLeave) {
-  let current = null;
-  const select = (index) => {
-    current = Math.max(0, Math.min(count - 1, index));
-    onSelect(current);
-  };
-  overlay.addEventListener("pointermove", (event) => {
-    const box = overlay.getBoundingClientRect();
-    select(indexAt(event.clientX - box.left));
-  });
-  overlay.addEventListener("pointerleave", () => {
-    if (document.activeElement !== overlay) onLeave();
-  });
-  overlay.addEventListener("focus", () => select(current ?? count - 1));
-  overlay.addEventListener("blur", onLeave);
-  overlay.addEventListener("keydown", (event) => {
-    const steps = { ArrowRight: 1, ArrowLeft: -1, PageUp: -10, PageDown: 10 };
-    if (event.key === "Home") select(0);
-    else if (event.key === "End") select(count - 1);
-    else if (event.key in steps) select((current ?? count - 1) + steps[event.key]);
-    else if (event.key === "Escape") return onLeave();
-    else return;
-    event.preventDefault();
-  });
-}
-
-// Zeichnet neu, wenn sich die Breite ändert
-function responsiveChart(frame, life, draw) {
-  let lastWidth = 0;
-  let frameRequest = 0;
-  const redraw = () => {
-    const width = Math.round(frame.clientWidth);
-    if (!width || width === lastWidth) return;
-    lastWidth = width;
-    draw(width);
-  };
-  const observer = new ResizeObserver(() => {
-    cancelAnimationFrame(frameRequest);
-    frameRequest = requestAnimationFrame(redraw);
-  });
-  observer.observe(frame);
-  life.onCleanup(() => {
-    observer.disconnect();
-    cancelAnimationFrame(frameRequest);
-  });
-  requestAnimationFrame(redraw);
-  return {
-    force() {
-      lastWidth = 0;
-      redraw();
-    },
-  };
-}
-
-function weekChart(allWeeks, life) {
-  // Wochen vor dem ersten Commit wären nur leere Fläche
-  const firstActive = allWeeks.findIndex((week) => week.commits > 0);
-  const weeks = firstActive > 0 ? allWeeks.slice(firstActive) : allWeeks;
-  const frame = h("div", { class: "viz-frame" });
-  const chartSlot = h("div", {});
-  frame.append(chartSlot);
-  const tooltip = tooltipLayer(frame);
-  const total = weeks.reduce((sum, week) => sum + week.commits, 0);
-
-  responsiveChart(frame, life, (width) => {
-    const height = 200;
-    const margin = { top: 12, right: 8, bottom: 26, left: 32 };
-    const plotWidth = Math.max(10, width - margin.left - margin.right);
-    const plotHeight = height - margin.top - margin.bottom;
-    const ticks = niceTicks(Math.max(1, ...weeks.map((week) => week.commits)), 4);
-    const maximum = ticks.at(-1);
-    const band = plotWidth / Math.max(1, weeks.length);
-    const barWidth = Math.max(1, Math.min(24, band - 2));
-    const y = (value) => margin.top + plotHeight - (value / maximum) * plotHeight;
-
-    const grid = ticks.map((tick) =>
-      svg(
-        "g",
-        {},
-        svg("line", { class: tick === 0 ? "viz-baseline" : "viz-grid", x1: margin.left, x2: width - margin.right, y1: y(tick), y2: y(tick) }),
-        svg("text", { class: "viz-axis-label", x: margin.left - 6, y: y(tick), "text-anchor": "end", "dominant-baseline": "middle" }, numberFormat.format(tick)),
-      ),
-    );
-
-    // Monatsnamen nur mit genug Abstand, sonst überlappen sie auf schmalen Bildschirmen
-    const monthLabels = [];
-    const minimumLabelGap = 34;
-    let lastMonth = null;
-    let lastLabelX = -Infinity;
-    weeks.forEach((week, index) => {
-      const date = parseDate(week.week_start);
-      if (!date) return;
-      const month = date.getMonth();
-      if (month !== lastMonth) {
-        const x = margin.left + band * index;
-        if (lastMonth !== null && x - lastLabelX >= minimumLabelGap && x <= width - margin.right - 20) {
-          monthLabels.push(svg("text", { class: "viz-axis-label", x, y: height - 8, "text-anchor": "start" }, monthFormat.format(date)));
-          lastLabelX = x;
-        }
-        lastMonth = month;
-      }
-    });
-
-    const bars = weeks.map((week, index) => {
-      const x = margin.left + band * index + (band - barWidth) / 2;
-      const top = y(week.commits);
-      return svg("path", { class: "viz-bar", d: columnPath(x, top, barWidth, margin.top + plotHeight - top), "data-index": index });
-    });
-
-    const highlight = svg("rect", { class: "viz-band-highlight", x: 0, y: margin.top, width: band, height: plotHeight, visibility: "hidden" });
-    const overlay = svg("rect", {
-      class: "viz-overlay",
-      x: margin.left,
-      y: margin.top,
-      width: plotWidth,
-      height: plotHeight,
-      tabindex: "0",
-      role: "img",
-      "aria-label": `Commits pro Woche, ${weeks.length} Wochen, zusammen ${total}. Pfeiltasten wählen eine Woche.`,
-    });
-    const chart = svg(
-      "svg",
-      { class: "viz-svg", width, height, viewBox: `0 0 ${width} ${height}` },
-      grid,
-      highlight,
-      bars,
-      monthLabels,
-      overlay,
-    );
-    fill(chartSlot, chart);
-
-    indexedPointer(
-      overlay,
-      weeks.length,
-      (x) => Math.floor(x / band),
-      (index) => {
-        const week = weeks[index];
-        const start = parseDate(week.week_start);
-        highlight.setAttribute("x", String(margin.left + band * index));
-        highlight.setAttribute("visibility", "visible");
-        tooltip.show(margin.left + band * index + band / 2, y(week.commits), [
-          { value: plural(week.commits, "Commit", "Commits"), label: start ? `Woche ab ${shortDayFormat.format(start)}` : "" },
-        ]);
-      },
-      () => {
-        highlight.setAttribute("visibility", "hidden");
-        tooltip.hide();
-      },
-    );
-  });
-
-  const tableView = h(
-    "details",
-    { class: "viz-table-toggle" },
-    h("summary", {}, "Als Tabelle"),
-    table(
-      ["Woche ab", { label: "Commits", numeric: true }],
-      [...weeks].reverse().map((week) =>
-        h("tr", {}, cell(parseDate(week.week_start) ? shortDayFormat.format(parseDate(week.week_start)) : "–"), cell(numberFormat.format(week.commits), { numeric: true })),
-      ),
-    ),
-  );
-  return [frame, tableView];
-}
-
-function languageChart(languages) {
+function createLanguageChart(languages) {
   // "Andere" vom Server landet immer im grauen Rest, nie auf einem Farbplatz
-  const sorted = languages.filter((item) => item.language !== "Andere").sort((a, b) => b.lines - a.lines);
-  const shown = sorted.slice(0, languageSlots);
-  const rest = sorted.slice(languageSlots).concat(languages.filter((item) => item.language === "Andere"));
-  if (rest.length) {
-    shown.push({
+  const sortedLanguages = languages.filter((languageEntry) => languageEntry.language !== "Andere").sort((left, right) => right.lines - left.lines);
+  const shownLanguages = sortedLanguages.slice(0, languageColorSlotCount);
+  const restLanguages = sortedLanguages.slice(languageColorSlotCount).concat(languages.filter((languageEntry) => languageEntry.language === "Andere"));
+  if (restLanguages.length) {
+    shownLanguages.push({
       language: "Andere",
-      files: rest.reduce((sum, item) => sum + item.files, 0),
-      lines: rest.reduce((sum, item) => sum + item.lines, 0),
-      other: true,
+      files: restLanguages.reduce((sum, languageEntry) => sum + languageEntry.files, 0),
+      lines: restLanguages.reduce((sum, languageEntry) => sum + languageEntry.lines, 0),
+      isOther: true,
     });
   }
-  const totalLines = shown.reduce((sum, item) => sum + item.lines, 0);
-  const parts = shown.filter((item) => item.lines > 0);
-  const slotClass = (item, index) => (item.other ? "viz-series-other" : `viz-series-${index + 1}`);
+  const totalLines = shownLanguages.reduce((sum, languageEntry) => sum + languageEntry.lines, 0);
+  const languagesWithLines = shownLanguages.filter((languageEntry) => languageEntry.lines > 0);
+  /** Gibt die Farbklasse für [languageEntry] an Stelle [index] zurück, „Andere“ immer grau */
+  const formatSlotClass = (languageEntry, index) => (languageEntry.isOther ? "viz-series-other" : `viz-series-${index + 1}`);
 
-  const frame = h("div", { class: "viz-frame" });
-  const tooltip = tooltipLayer(frame);
-  const bar = h(
+  const frame = createElement("div", { class: "viz-frame" });
+  const tooltip = createTooltipLayer(frame);
+  const segmentedBar = createElement(
     "div",
     { class: "viz-segmented", role: "group", "aria-label": "Zeilen pro Sprache" },
-    parts.map((item, index) => {
-      const share = totalLines ? item.lines / totalLines : 0;
-      const label = `${item.language}: ${numberFormat.format(item.lines)} Zeilen, ${percentFormat.format(share)}`;
-      const segment = h(
+    languagesWithLines.map((languageEntry, index) => {
+      const share = totalLines ? languageEntry.lines / totalLines : 0;
+      const label = `${languageEntry.language}: ${numberFormat.format(languageEntry.lines)} Zeilen, ${percentFormat.format(share)}`;
+      const segment = createElement(
         "div",
         {
-          class: `viz-segment ${slotClass(item, index)}`,
-          style: `flex-grow: ${item.lines}`,
+          class: `viz-segment ${formatSlotClass(languageEntry, index)}`,
+          style: `flex-grow: ${languageEntry.lines}`,
           tabindex: "0",
           role: "img",
           "aria-label": label,
         },
-        share >= 0.09 ? h("span", { class: "viz-segment-label" }, percentFormat.format(share)) : null,
+        share >= 0.09 ? createElement("span", { class: "viz-segment-label" }, percentFormat.format(share)) : null,
       );
-      const show = () => {
+      const showTooltip = () => {
         const frameBox = frame.getBoundingClientRect();
-        const box = segment.getBoundingClientRect();
-        tooltip.show(box.left - frameBox.left + box.width / 2, box.top - frameBox.top, [
-          { value: `${numberFormat.format(item.lines)} Zeilen`, label: `${item.language} · ${percentFormat.format(share)}`, key: slotClass(item, index) },
+        const segmentBox = segment.getBoundingClientRect();
+        tooltip.show(segmentBox.left - frameBox.left + segmentBox.width / 2, segmentBox.top - frameBox.top, [
+          { primaryText: `${numberFormat.format(languageEntry.lines)} Zeilen`, label: `${languageEntry.language} · ${percentFormat.format(share)}`, keyClass: formatSlotClass(languageEntry, index) },
         ]);
       };
-      segment.addEventListener("pointerenter", show);
-      segment.addEventListener("focus", show);
+      segment.addEventListener("pointerenter", showTooltip);
+      segment.addEventListener("focus", showTooltip);
       segment.addEventListener("pointerleave", () => tooltip.hide());
       segment.addEventListener("blur", () => tooltip.hide());
       return segment;
     }),
   );
-  frame.prepend(bar);
+  frame.prepend(segmentedBar);
 
   // Die Tabelle mit Farbfeldern ist zugleich die Legende
-  const rows = shown.map((item, index) =>
-    h(
+  const rows = shownLanguages.map((languageEntry, index) =>
+    createElement(
       "tr",
       {},
-      cell(h("span", { class: "viz-legend-cell" }, h("span", { class: `viz-swatch ${slotClass(item, index)}`, "aria-hidden": "true" }), item.language)),
-      cell(numberFormat.format(item.files), { numeric: true }),
-      cell(numberFormat.format(item.lines), { numeric: true }),
-      cell(totalLines ? percentFormat.format(item.lines / totalLines) : "–", { numeric: true }),
+      createCell(createElement("span", { class: "viz-legend-cell" }, createElement("span", { class: `viz-swatch ${formatSlotClass(languageEntry, index)}`, "aria-hidden": "true" }), languageEntry.language)),
+      createCell(numberFormat.format(languageEntry.files), { isNumeric: true }),
+      createCell(numberFormat.format(languageEntry.lines), { isNumeric: true }),
+      createCell(totalLines ? percentFormat.format(languageEntry.lines / totalLines) : "–", { isNumeric: true }),
     ),
   );
-  const legend = table(["Sprache", { label: "Dateien", numeric: true }, { label: "Zeilen", numeric: true }, { label: "Anteil", numeric: true }], rows, "viz-data-table");
+  const legend = createTable(["Sprache", { label: "Dateien", isNumeric: true }, { label: "Zeilen", isNumeric: true }, { label: "Anteil", isNumeric: true }], rows, "viz-data-table");
   legend.classList.add("view-fill");
   return [frame, legend];
 }
 
 // Waagerechte Balkenliste, Wert am Balkenende
-function barList(items, { label, value, valueText, mono = false, fill = false, className = "" }) {
-  const maximum = Math.max(1, ...items.map(value));
-  return h(
+function createBarList(barEntries, { readLabel, readValue, formatValue, isMonospace = false, shouldFill = false, className = "" }) {
+  const maximum = Math.max(1, ...barEntries.map(readValue));
+  return createElement(
     "ol",
-    { class: ["viz-barlist", fill ? "view-fill" : "", className].filter(Boolean).join(" ") },
-    items.map((item) =>
-      h(
+    { class: ["viz-barlist", shouldFill ? "view-fill" : "", className].filter(Boolean).join(" ") },
+    barEntries.map((barEntry) =>
+      createElement(
         "li",
         {},
-        h("span", { class: `viz-barlist-label${mono ? " mono" : ""}`, title: label(item) }, label(item)),
-        h(
+        createElement("span", { class: `viz-barlist-label${isMonospace ? " mono" : ""}`, title: readLabel(barEntry) }, readLabel(barEntry)),
+        createElement(
           "span",
           { class: "viz-barlist-track" },
-          h("span", { class: "viz-barlist-bar", style: `width: ${Math.max(2, (value(item) / maximum) * 100)}%` }),
-          h("span", { class: "viz-barlist-value" }, valueText(item)),
+          createElement("span", { class: "viz-barlist-bar", style: `width: ${Math.max(2, (readValue(barEntry) / maximum) * 100)}%` }),
+          createElement("span", { class: "viz-barlist-value" }, formatValue(barEntry)),
         ),
       ),
     ),
   );
 }
 
-// ---------------------------------------------------------------------------
-// Repo
-// ---------------------------------------------------------------------------
-
-export function renderRepo(container, { signal } = {}) {
-  const life = lifecycle(signal);
-  let subLife = null;
-  const body = h("div", { class: "repo-body", role: "tabpanel" });
-  const tabs = [
-    ["history", "Verlauf"],
-    ["stats", "Statistik"],
-    ["readme", "README"],
-    ["ci", "GitHub"],
-  ];
-  const tabSlot = h("div", {});
-
-  const show = (id) => {
-    repoTab = id;
-    subLife?.dispose();
-    subLife = lifecycle();
-    fill(tabSlot, subTabs(tabs, id, show, "Repo-Bereiche"));
-    body.setAttribute("aria-labelledby", `view-tab-${id}`);
-    const views = { history: historyView, stats: statsView, readme: readmeView, ci: ciView };
-    (views[id] ?? historyView)(body, subLife);
-  };
-
-  fill(container, h("div", { class: "page repo-page" }, pageTitle("Repo"), tabSlot, body));
-  show(tabs.some(([id]) => id === repoTab) ? repoTab : "history");
-  life.onCleanup(() => subLife?.dispose());
-  return () => life.dispose();
-}
-
-function parseCommitSubject(subject) {
-  const match = /^(\w+)(?:\(([^)]*)\))?(!)?:\s*(.*)$/.exec(subject ?? "");
-  if (!match) return { type: null, scope: null, breaking: false, text: subject ?? "" };
-  const type = match[1].toLowerCase();
-  return { type: commitTypes[type] ? type : null, scope: match[2] || null, breaking: Boolean(match[3]), text: match[4] || subject };
-}
-
-function clockElement(iso) {
-  const date = parseDate(iso);
-  if (!date) return h("span", { class: "muted" }, "–");
-  return h("time", { datetime: date.toISOString(), title: formatDate(iso) }, timeFormat.format(date));
-}
-
-// showAuthor: nur Autoren, die nicht der häufigste sind, stehen in der Zeile
-function commitItem(commit, mainAuthor) {
-  const showAuthor = mainAuthor != null && commit.author !== mainAuthor;
-  const subject = parseCommitSubject(commit.subject);
-  return h(
-    "li",
-    { class: "repo-commit" },
-    h("span", { class: "repo-dot", "aria-hidden": "true" }),
-    h(
-      "div",
-      { class: "repo-commit-main" },
-      h(
-        "p",
-        { class: "repo-commit-subject" },
-        subject.type ? h("span", { class: `chip repo-type repo-type-${subject.type}` }, commitTypes[subject.type]) : null,
-        subject.scope ? h("span", { class: "repo-scope muted" }, subject.scope) : null,
-        subject.breaking ? h("span", { class: "chip warn" }, "Bruch") : null,
-        h("span", {}, subject.text),
-      ),
-      h(
-        "p",
-        { class: "repo-commit-meta muted" },
-        showAuthor ? h("span", { class: "repo-author" }, commit.author) : null,
-        h("span", { class: "mono repo-hash", title: commit.hash }, commit.short ?? String(commit.hash ?? "").slice(0, 7)),
-        h("span", { class: "repo-clock" }, clockElement(commit.date)),
-        h("span", { class: "repo-files" }, commit.files != null ? plural(commit.files, "Datei", "Dateien") : ""),
-        h(
-          "span",
-          { class: "mono repo-diff", "aria-label": `${commit.insertions ?? 0} Zeilen hinzu, ${commit.deletions ?? 0} Zeilen entfernt` },
-          h("span", { class: "repo-added" }, `+${numberFormat.format(commit.insertions ?? 0)}`),
-          " ",
-          h("span", { class: "repo-removed" }, `−${numberFormat.format(commit.deletions ?? 0)}`),
-        ),
-      ),
-      commit.body?.trim() ? h("details", { class: "repo-commit-body" }, h("summary", {}, "Beschreibung"), h("p", {}, commit.body.trim())) : null,
-    ),
-  );
-}
-
-function historyView(body, life) {
-  const state = { commits: [], total: 0, head: null, fetchedAt: null, loading: false, error: null };
-  const meta = h("p", { class: "muted repo-meta" });
-  const list = h("div", { class: "repo-timeline-wrap" });
-  const footer = h("div", { class: "repo-more" });
-  fill(body, panel({ title: "Commits", actions: meta, wide: true }, list, footer));
-
-  const draw = () => {
-    fill(
-      meta,
-      state.total ? `${plural(state.total, "Commit", "Commits")} · ` : null,
-      "gepullt ",
-      state.fetchedAt ? timeElement(state.fetchedAt) : h("span", {}, "unbekannt"),
-    );
-    if (!state.commits.length) {
-      fill(list, state.loading ? loadingView() : state.error ? errorView(state.error, () => loadPage(true)) : emptyView("Noch keine Commits", null));
-    } else {
-      const authorCounts = new Map();
-      for (const commit of state.commits) authorCounts.set(commit.author, (authorCounts.get(commit.author) ?? 0) + 1);
-      const mainAuthor = authorCounts.size > 1 ? [...authorCounts].sort((a, b) => b[1] - a[1])[0][0] : null;
-      fill(
-        list,
-        h(
-          "ol",
-          { class: "repo-timeline" },
-          groupByDay(state.commits, (commit) => commit.date).map((group) =>
-            h(
-              "li",
-              { class: "repo-day" },
-              h("h3", { class: "repo-day-title" }, group.title),
-              h("ol", { class: "repo-commits" }, group.items.map((commit) => commitItem(commit, mainAuthor))),
-            ),
-          ),
-        ),
-      );
-    }
-    const more = state.commits.length < state.total;
-    fill(
-      footer,
-      state.commits.length && state.error ? errorView(state.error, () => loadPage(false)) : null,
-      more
-        ? h(
-            "button",
-            { class: "button", type: "button", disabled: state.loading, onclick: () => loadPage(false) },
-            state.loading ? "Lädt …" : `Mehr laden (${numberFormat.format(state.total - state.commits.length)})`,
-          )
-        : null,
-    );
-  };
-
-  const loadPage = async (fresh) => {
-    if (state.loading) return;
-    state.loading = true;
-    state.error = null;
-    if (fresh) list.classList.add("view-refreshing");
-    draw();
-    try {
-      const skip = fresh ? 0 : state.commits.length;
-      const data = await load(`/api/git/commits?skip=${skip}&limit=${commitPageSize}`, life);
-      if (!life.alive) return;
-      const commits = data?.commits ?? [];
-      // Hat sich HEAD zwischendurch geändert, passt die Seite nicht mehr an die alte Liste
-      if (!fresh && state.head && data?.head !== state.head) {
-        state.loading = false;
-        return loadPage(true);
-      }
-      state.commits = fresh ? commits : state.commits.concat(commits);
-      state.total = data?.total ?? state.commits.length;
-      state.head = data?.head ?? null;
-      state.fetchedAt = data?.fetched_at ?? null;
-    } catch (error) {
-      if (!life.alive) return;
-      state.error = error;
-    } finally {
-      state.loading = false;
-      list.classList.remove("view-refreshing");
-    }
-    if (life.alive) draw();
-  };
-
-  loadPage(true);
-}
-
-function statsView(body, life) {
-  const slot = h("div", {});
+function renderReadmeTab(body, life) {
+  const slot = createElement("div", {});
   fill(body, slot);
-
-  const drawStats = (stats) => {
-    const totalLines = (stats.languages ?? []).reduce((sum, item) => sum + item.lines, 0);
-    const totalFiles = (stats.languages ?? []).reduce((sum, item) => sum + item.files, 0);
-    const authors = [...(stats.authors ?? [])].sort((a, b) => b.commits - a.commits);
-    const authorText = authors.map((author) => `${author.name} ${numberFormat.format(author.commits)}`).join(" · ");
-    // Autoren als sechste Kachel statt eines fast leeren eigenen Panels: 6 Kacheln teilen sich sauber in 6, 3 oder 2 Spalten
-    const tiles = tileRow([
-      tile("Commits", numberFormat.format(stats.total_commits ?? 0)),
-      tile("Zeilen", numberFormat.format(totalLines)),
-      tile("Dateien", numberFormat.format(totalFiles)),
-      tile("Erster Commit", parseDate(stats.first_commit_at) ? shortDateFormat.format(parseDate(stats.first_commit_at)) : "–"),
-      tile("Letzter Commit", describeTime(stats.last_commit_at)),
-      tile("Autoren", h("span", { title: authorText }, numberFormat.format(authors.length), authors.length ? h("small", { class: "muted view-tile-detail" }, authorText) : null)),
-    ]);
-    const weeks = stats.weeks ?? [];
-    const types = [...(stats.types ?? [])].sort((a, b) => b.commits - a.commits);
-    const hotFiles = stats.hot_files ?? [];
-    return h(
-      "div",
-      { class: "grid" },
-      h("div", { class: "view-wide" }, tiles),
-      panel(
-        { title: "Commits pro Woche", wide: true },
-        weeks.some((week) => week.commits > 0) ? weekChart(weeks, life) : emptyView("Keine Commits im letzten Jahr", null),
-      ),
-      // Ähnlich hohe Panels nebeneinander, die Liste füllt die Höhe ihres Panels
-      pair(
-        panel({ title: "Zeilen nach Sprache" }, stats.languages?.length ? languageChart(stats.languages) : emptyView("Keine Dateien", null)),
-        panel(
-          { title: "Commit-Arten" },
-          types.length
-            ? barList(types, { label: (item) => commitTypes[item.type] ?? item.type, value: (item) => item.commits, valueText: (item) => numberFormat.format(item.commits), fill: true })
-            : emptyView("Keine Commits", null),
-        ),
-      ),
-      panel(
-        { title: "Meistgeändert (90 Tage)", wide: true },
-        hotFiles.length
-          ? barList(hotFiles, { label: (item) => item.path, value: (item) => item.changes, valueText: (item) => numberFormat.format(item.changes), mono: true, className: "viz-barlist-paths" })
-          : emptyView("Keine Änderungen", null),
-      ),
-    );
-  };
-
-  loadInto(slot, life, "/api/git/stats", drawStats);
-}
-
-function tile(label, value) {
-  return h("div", { class: "view-tile" }, h("dt", {}, label), h("dd", {}, value));
-}
-
-// Kachelreihe ohne halb leere letzte Reihe: die Spaltenzahl teilt die Kachelzahl (über Container-Abfragen in views.css)
-function tileRow(tiles) {
-  return h("div", { class: "view-tiles-host" }, h("dl", { class: `view-tiles view-tiles-${tiles.length}` }, tiles));
-}
-
-function slugify(text) {
-  return text
-    .trim()
-    .toLowerCase()
-    .replace(/[^\p{L}\p{N}\s_-]/gu, "")
-    .replace(/\s/g, "-");
-}
-
-function readmeView(body, life) {
-  const slot = h("div", {});
-  fill(body, slot);
-  loadInto(slot, life, "/api/readme", (data) => {
+  loadInto(slot, life, "/api/readme", (readme) => {
     // renderMarkdown filtert über DOMPurify und liefert ein DocumentFragment
-    const article = h("article", { class: "markdown repo-readme" }, renderMarkdown(data?.markdown ?? ""));
+    const article = createElement("article", { class: "markdown repo-readme" }, renderMarkdown(readme?.markdown ?? ""));
 
     // Überschriften bekommen Anker wie auf GitHub, mit Präfix gegen Kollisionen mit der Seite
-    const used = new Map();
+    const slugCounts = new Map();
     const headings = [...article.querySelectorAll("h1, h2, h3, h4")];
     for (const heading of headings) {
-      const base = slugify(heading.textContent ?? "");
-      const count = used.get(base) ?? 0;
-      used.set(base, count + 1);
-      heading.id = `readme-${count ? `${base}-${count}` : base}`;
+      const baseSlug = slugify(heading.textContent ?? "");
+      const count = slugCounts.get(baseSlug) ?? 0;
+      slugCounts.set(baseSlug, count + 1);
+      heading.id = `readme-${count ? `${baseSlug}-${count}` : baseSlug}`;
       heading.tabIndex = -1;
     }
     for (const link of article.querySelectorAll("a[href]")) {
-      const href = link.getAttribute("href") ?? "";
-      if (href.startsWith("#")) {
+      const linkAddress = link.getAttribute("href") ?? "";
+      if (linkAddress.startsWith("#")) {
         // Sonst würde der Hash-Router der Seite den Bereich wechseln
         link.addEventListener("click", (event) => {
           event.preventDefault();
-          let target = null;
+          let targetHeading = null;
           try {
-            target = article.querySelector(`#readme-${CSS.escape(decodeURIComponent(href.slice(1)).toLowerCase())}`);
+            targetHeading = article.querySelector(`#readme-${CSS.escape(decodeURIComponent(linkAddress.slice(1)).toLowerCase())}`);
           } catch {
-            target = null;
+            targetHeading = null;
           }
-          if (target) {
-            target.scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "start" });
-            target.focus({ preventScroll: true });
-          }
+          if (targetHeading) scrollToHeading(targetHeading);
         });
-      } else if (/^https?:\/\//i.test(href)) {
+      } else if (/^https?:\/\//i.test(linkAddress)) {
         link.target = "_blank";
         link.rel = "noopener noreferrer";
       } else {
         // Relative Links zeigen auf Dateien im Repo, die die Seite nicht ausliefert
         link.removeAttribute("href");
         link.classList.add("repo-readme-file");
-        link.title = `Datei im Repo: ${href}`;
+        link.title = `Datei im Repo: ${linkAddress}`;
       }
     }
 
     // Das eigene Inhaltsverzeichnis der README doppelt sonst diese Liste
-    const toc = headings.filter((heading) => heading.tagName === "H2" && heading.textContent?.trim().toLowerCase() !== "inhalt");
-    const nav = toc.length
-      ? h(
+    const contentsHeadings = headings.filter((heading) => heading.tagName === "H2" && heading.textContent?.trim().toLowerCase() !== "inhalt");
+    const contentsNavigation = contentsHeadings.length
+      ? createElement(
           "nav",
           { class: "panel repo-readme-toc", "aria-label": "Inhalt der README" },
-          h(
+          createElement(
             "ol",
             {},
-            toc.map((heading) =>
-              h(
+            contentsHeadings.map((heading) =>
+              createElement(
                 "li",
                 {},
-                h(
+                createElement(
                   "a",
                   {
                     href: `#${heading.id}`,
                     onclick: (event) => {
                       event.preventDefault();
-                      heading.scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "start" });
-                      heading.focus({ preventScroll: true });
+                      scrollToHeading(heading);
                     },
                   },
                   heading.textContent,
@@ -1118,16 +1115,144 @@ function readmeView(body, life) {
         )
       : null;
 
-    return h(
+    return createElement(
       "div",
       { class: "repo-readme-layout" },
-      nav,
-      h("div", { class: "panel repo-readme-panel" }, article),
+      contentsNavigation,
+      createElement("div", { class: "panel repo-readme-panel" }, article),
     );
   });
 }
 
-function runState(run) {
+function slugify(text) {
+  return text
+    .trim()
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s_-]/gu, "")
+    .replace(/\s/g, "-");
+}
+
+/** Scrollt zu [heading] und setzt den Fokus darauf, bei reduzierter Bewegung ohne Animation */
+function scrollToHeading(heading) {
+  heading.scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "start" });
+  heading.focus({ preventScroll: true });
+}
+
+function renderCiTab(body, life) {
+  const slot = createElement("div", {});
+  let refreshTimer = null;
+  life.addCleanup(() => clearTimeout(refreshTimer));
+  let isRunning = false;
+  const refresh = async () => {
+    clearTimeout(refreshTimer);
+    const ciData = await loadInto(slot, life, "/api/ci", drawCi);
+    if (!life.isAlive) return;
+    // Erneut versuchen im Fehlerfall soll auch das Nachsehen wieder starten
+    const retryButton = slot.querySelector(":scope > .error-box button");
+    if (retryButton) {
+      retryButton.onclick = null;
+      retryButton.replaceWith(createElement("button", { class: "button small", type: "button", onclick: refresh }, "Erneut versuchen"));
+    }
+    // Solange ein Lauf nicht fertig ist, jede Minute nachsehen, auch nach einem Fehler beim Abruf
+    if (ciData) isRunning = Boolean(ciData.runs?.[0] && ciData.runs[0].status !== "completed");
+    if (isRunning) scheduleRefresh();
+  };
+
+  function drawCi(ciData) {
+    if (!ciData?.configured) {
+      return createPanel(
+        { title: "GitHub Actions", isWide: true },
+        createEmptyView(
+          "Nicht verbunden",
+          createElement("span", {}, createElement("code", {}, "GITHUB_TOKEN"), " in dev/.env setzen (fine-grained, nur zamaric, Actions + Metadata lesen)."),
+        ),
+      );
+    }
+    const runs = ciData.runs ?? [];
+    if (!runs.length) return createPanel({ title: "GitHub Actions", isWide: true }, createEmptyView("Noch keine Läufe", null));
+    const [latestRun, ...olderRuns] = runs;
+    const latestState = describeRunState(latestRun);
+    const latestUrl = filterSafeExternalUrl(latestRun.url, "https://github.com/");
+    return createElement(
+      "div",
+      { class: "grid" },
+      createPanel(
+        { title: "Letzter Lauf", isWide: true, className: `repo-ci-latest repo-ci-${latestState.kind}` },
+        createElement(
+          "div",
+          { class: "repo-ci-hero" },
+          createStatusChip(latestState.kind, latestState.label),
+          createElement("p", { class: "repo-ci-title" }, latestRun.title ?? "Ohne Titel"),
+          createElement(
+            "p",
+            { class: "muted repo-commit-meta" },
+            latestRun.branch && latestRun.branch !== "main" ? createElement("span", {}, latestRun.branch) : null,
+            createElement("span", { class: "mono" }, String(latestRun.commit ?? "").slice(0, 7) || "–"),
+            createTimeElement(latestRun.started_at),
+            createElement("span", {}, formatDuration(latestRun.started_at, latestRun.updated_at)),
+            latestUrl ? createElement("a", { href: latestUrl, target: "_blank", rel: "noopener noreferrer" }, "GitHub ↗") : null,
+          ),
+        ),
+        (ciData.latest_jobs ?? []).map((job) => {
+          const jobState = describeRunState(job);
+          return createElement(
+            "div",
+            { class: "repo-ci-job" },
+            // Status am Job nur, wenn er vom Lauf abweicht
+            createElement("h3", {}, jobState.label !== latestState.label ? createStatusChip(jobState.kind, jobState.label) : null, createElement("span", {}, job.name)),
+            createElement(
+              "ol",
+              { class: "repo-ci-steps" },
+              (job.steps ?? []).map((step) => {
+                const stepState = describeRunState(step);
+                return createElement(
+                  "li",
+                  { class: `repo-ci-step repo-ci-step-${stepState.kind}` },
+                  createElement("span", { class: "view-chip-symbol", role: "img", "aria-label": stepState.label }, { ok: "✓", error: "✕", warn: "…", muted: "–" }[stepState.kind]),
+                  createElement("span", {}, step.name),
+                  stepState.kind === "ok" ? null : createElement("span", { class: "muted" }, stepState.label),
+                );
+              }),
+            ),
+          );
+        }),
+      ),
+      olderRuns.length
+        ? createPanel(
+            { title: "Frühere Läufe", isWide: true },
+            createTable(
+              ["Status", "Titel", "Commit", "Start", "Dauer"],
+              olderRuns.map((run) => {
+                const olderRunState = describeRunState(run);
+                const runUrl = filterSafeExternalUrl(run.url, "https://github.com/");
+                return createElement(
+                  "tr",
+                  {},
+                  createCell(createStatusChip(olderRunState.kind, olderRunState.label)),
+                  createCell(runUrl ? createElement("a", { href: runUrl, target: "_blank", rel: "noopener noreferrer" }, run.title ?? "Ohne Titel") : (run.title ?? "Ohne Titel")),
+                  createCell(String(run.commit ?? "").slice(0, 7) || "–", { isMonospace: true }),
+                  createCell(createTimeElement(run.started_at)),
+                  createCell(formatDuration(run.started_at, run.updated_at), { isNumeric: true }),
+                );
+              }),
+            ),
+          )
+        : null,
+    );
+  }
+
+  const scheduleRefresh = () => {
+    refreshTimer = setTimeout(() => {
+      if (document.visibilityState === "visible") refresh();
+      else scheduleRefresh();
+    }, ciRefreshMilliseconds);
+  };
+  fill(body, slot);
+
+  refresh();
+}
+
+function describeRunState(run) {
   if (!run) return { kind: "muted", label: "Unbekannt" };
   if (run.status && run.status !== "completed") {
     return { kind: "warn", label: run.status === "queued" || run.status === "waiting" || run.status === "pending" || run.status === "requested" ? "Wartet" : "Läuft" };
@@ -1146,350 +1271,270 @@ function runState(run) {
   return conclusions[run.conclusion] ?? { kind: "muted", label: run.conclusion ?? "Unbekannt" };
 }
 
-function ciView(body, life) {
-  const slot = h("div", {});
-  let timer = null;
-  life.onCleanup(() => clearTimeout(timer));
-  let running = false;
-  const schedule = () => {
-    timer = setTimeout(() => {
-      if (document.visibilityState === "visible") refresh();
-      else schedule();
-    }, ciRefreshMs);
-  };
-  const refresh = async () => {
-    clearTimeout(timer);
-    const data = await loadInto(slot, life, "/api/ci", drawCi);
-    if (!life.alive) return;
-    // Erneut versuchen im Fehlerfall soll auch das Nachsehen wieder starten
-    const retry = slot.querySelector(":scope > .error-box button");
-    if (retry) {
-      retry.onclick = null;
-      retry.replaceWith(h("button", { class: "button small", type: "button", onclick: refresh }, "Erneut versuchen"));
-    }
-    // Solange ein Lauf nicht fertig ist, jede Minute nachsehen, auch nach einem Fehler beim Abruf
-    if (data) running = Boolean(data.runs?.[0] && data.runs[0].status !== "completed");
-    if (running) schedule();
-  };
-  fill(body, slot);
-
-  function drawCi(data) {
-    if (!data?.configured) {
-      return panel(
-        { title: "GitHub Actions", wide: true },
-        emptyView(
-          "Nicht verbunden",
-          h("span", {}, h("code", {}, "GITHUB_TOKEN"), " in dev/.env setzen (fine-grained, nur zamaric, Actions + Metadata lesen)."),
-        ),
-      );
-    }
-    const runs = data.runs ?? [];
-    if (!runs.length) return panel({ title: "GitHub Actions", wide: true }, emptyView("Noch keine Läufe", null));
-    const [latest, ...older] = runs;
-    const state = runState(latest);
-    const latestUrl = safeExternalUrl(latest.url, "https://github.com/");
-    return h(
-      "div",
-      { class: "grid" },
-      panel(
-        { title: "Letzter Lauf", wide: true, className: `repo-ci-latest repo-ci-${state.kind}` },
-        h(
-          "div",
-          { class: "repo-ci-hero" },
-          statusChip(state.kind, state.label),
-          h("p", { class: "repo-ci-title" }, latest.title ?? "Ohne Titel"),
-          h(
-            "p",
-            { class: "muted repo-commit-meta" },
-            latest.branch && latest.branch !== "main" ? h("span", {}, latest.branch) : null,
-            h("span", { class: "mono" }, String(latest.commit ?? "").slice(0, 7) || "–"),
-            timeElement(latest.started_at),
-            h("span", {}, durationText(latest.started_at, latest.updated_at)),
-            latestUrl ? h("a", { href: latestUrl, target: "_blank", rel: "noopener noreferrer" }, "GitHub ↗") : null,
-          ),
-        ),
-        (data.latest_jobs ?? []).map((job) => {
-          const jobState = runState(job);
-          return h(
-            "div",
-            { class: "repo-ci-job" },
-            // Status am Job nur, wenn er vom Lauf abweicht
-            h("h3", {}, jobState.label !== state.label ? statusChip(jobState.kind, jobState.label) : null, h("span", {}, job.name)),
-            h(
-              "ol",
-              { class: "repo-ci-steps" },
-              (job.steps ?? []).map((step) => {
-                const stepState = runState(step);
-                return h(
-                  "li",
-                  { class: `repo-ci-step repo-ci-step-${stepState.kind}` },
-                  h("span", { class: "view-chip-symbol", role: "img", "aria-label": stepState.label }, { ok: "✓", error: "✕", warn: "…", muted: "–" }[stepState.kind]),
-                  h("span", {}, step.name),
-                  stepState.kind === "ok" ? null : h("span", { class: "muted" }, stepState.label),
-                );
-              }),
-            ),
-          );
-        }),
-      ),
-      older.length
-        ? panel(
-            { title: "Frühere Läufe", wide: true },
-            table(
-              ["Status", "Titel", "Commit", "Start", "Dauer"],
-              older.map((run) => {
-                const runStatus = runState(run);
-                const url = safeExternalUrl(run.url, "https://github.com/");
-                return h(
-                  "tr",
-                  {},
-                  cell(statusChip(runStatus.kind, runStatus.label)),
-                  cell(url ? h("a", { href: url, target: "_blank", rel: "noopener noreferrer" }, run.title ?? "Ohne Titel") : (run.title ?? "Ohne Titel")),
-                  cell(String(run.commit ?? "").slice(0, 7) || "–", { mono: true }),
-                  cell(timeElement(run.started_at)),
-                  cell(durationText(run.started_at, run.updated_at), { numeric: true }),
-                );
-              }),
-            ),
-          )
-        : null,
-    );
-  }
-
-  refresh();
+/** Gibt [url] nur zurück, wenn sie mit [allowedPrefix] beginnt, sonst null */
+function filterSafeExternalUrl(url, allowedPrefix) {
+  return typeof url === "string" && url.startsWith(allowedPrefix) ? url : null;
 }
 
-// ---------------------------------------------------------------------------
 // Datenbank
-// ---------------------------------------------------------------------------
-
-function backgroundJob({
-  life,
-  slot,
-  url,
-  buttonLabel,
-  progressLabel,
-  resultView,
-  showsLastResult = false,
-  onFinished = null,
-  requestBody = null,
-  onProgress = null,
-}) {
-  const idle = { running: false, total: 0, done: 0, failed: 0 };
-  const state = { progress: null, timer: null, starting: false, failures: 0, pollError: null };
-  life.onCleanup(() => clearTimeout(state.timer));
-
-  function draw() {
-    const progress = state.progress;
-    const running = Boolean(progress?.running) || state.starting;
-    let status = null;
-    if (progress?.error) {
-      status = errorView(progress.error);
-    } else if (state.pollError) {
-      // Stand nicht mehr abrufbar: Fehler mit Ausweg statt eines ewig gesperrten Knopfs
-      status = h(
-        "p",
-        { class: "muted", role: "status" },
-        `${errorText(state.pollError)} `,
-        h("button", { class: "button small", type: "button", onclick: retry }, "Erneut versuchen"),
-      );
-    } else if (running) {
-      const percent = progress?.total ? Math.round((progress.done / progress.total) * 100) : 0;
-      status = [
-        h(
-          "div",
-          { class: "progress", role: "progressbar", "aria-label": progressLabel, "aria-valuemin": "0", "aria-valuemax": "100", "aria-valuenow": String(percent) },
-          h("span", { style: `width: ${percent}%` }),
-        ),
-        h("p", { class: "muted", role: "status" }, progress?.total ? `${progress.done} / ${progress.total}` : "Sucht …"),
-      ];
-    } else if (progress?.finished || (showsLastResult && progress?.finished_at)) {
-      status = resultView(progress);
-    }
-    const hadFocus = slot.contains(document.activeElement);
-    fill(
-      slot,
-      status,
-      state.pollError
-        ? null
-        : h(
-            "button",
-            { class: "button small", type: "button", disabled: running, onclick: () => start() },
-            running ? "Läuft …" : buttonLabel,
-          ),
-    );
-    if (hadFocus) slot.querySelector("button:not(:disabled)")?.focus();
-  }
-
-  function reportError(error) {
-    onProgress?.({ ...state.progress, running: false, error });
-  }
-
-  function retry() {
-    state.failures = 0;
-    state.pollError = null;
-    draw();
-    poll();
-  }
-
-  function apply(progress) {
-    const wasRunning = state.progress?.running ?? false;
-    state.progress = { ...progress, finished: !progress.running && (wasRunning || state.progress?.finished) };
-    draw();
-    onProgress?.(state.progress);
-    if (wasRunning && !progress.running && !state.starting) onFinished?.(progress);
-    clearTimeout(state.timer);
-    if (progress.running) state.timer = setTimeout(poll, checksumPollMs);
-  }
-
-  async function poll() {
-    if (!life.alive) return;
-    try {
-      const progress = await load(url, life);
-      if (!life.alive) return;
-      state.failures = 0;
-      state.pollError = null;
-      apply(progress ?? idle);
-    } catch (error) {
-      if (!life.alive) return;
-      clearTimeout(state.timer);
-      if (isSessionExpired(error)) return;
-      if (!state.progress) {
-        state.progress = { running: false, error };
-        draw();
-        reportError(error);
-        return;
-      }
-      if (!state.progress.running) return;
-      // Ein einzelner Netzfehler während eines Durchgangs: später erneut fragen
-      state.failures += 1;
-      if (state.failures >= checksumMaxFailures) {
-        state.pollError = error;
-        draw();
-        reportError(error);
-        return;
-      }
-      state.timer = setTimeout(poll, checksumRetryMs);
-    }
-  }
-
-  async function start(body = requestBody?.()) {
-    if (state.starting || (state.progress?.running && !state.pollError)) return;
-    state.starting = true;
-    state.failures = 0;
-    state.pollError = null;
-    clearTimeout(state.timer);
-    state.progress = {
-      ...idle,
-      results: state.progress?.results,
-      last_run_results: state.progress?.last_run_results,
-      checks: body?.checks,
-      running: true,
-      finished: false,
-    };
-    draw();
-    onProgress?.(state.progress);
-    try {
-      const progress = await load(url, life, body === undefined ? { method: "POST" } : { method: "POST", body });
-      if (!life.alive) return;
-      state.starting = false;
-      apply(progress ?? idle);
-    } catch (error) {
-      if (!life.alive) return;
-      state.starting = false;
-      state.progress = { running: false, error };
-      draw();
-      onProgress?.(state.progress);
-    }
-  }
-
-  return { draw, poll, start };
-}
 
 export function renderDatabase(container, { signal } = {}) {
-  const life = lifecycle(signal);
+  const life = createLifecycle(signal);
   const slots = {
-    checks: h("div", { class: "db-checks" }),
-    checksAll: h("div", { class: "db-checks-actions" }),
-    files: h("div", {}),
-    checksums: h("div", { class: "db-checksums" }),
-    fileJob: h("div", { class: "db-checksums" }),
-    storage: h("div", {}),
-    releases: h("div", {}),
-    cron: h("div", {}),
+    checks: createElement("div", { class: "db-checks" }),
+    checkActions: createElement("div", { class: "db-checks-actions" }),
+    unusedFiles: createElement("div", {}),
+    sha256Backfill: createElement("div", { class: "db-checksums" }),
+    fileCheckJob: createElement("div", { class: "db-checksums" }),
+    storage: createElement("div", {}),
+    releases: createElement("div", {}),
+    cron: createElement("div", {}),
   };
-  const checks = {
-    database: { running: false, checkedAt: null, findings: null, error: null },
-    content: { running: false, checkedAt: null, findings: null, error: null },
-    files: { progress: null, results: {}, lastRun: {}, signature: null },
-    hidden: new Set(),
+  const checkState = {
+    database: { isRunning: false, checkedAt: null, findings: null, error: null },
+    content: { isRunning: false, checkedAt: null, findings: null, error: null },
+    files: { progress: null, results: {}, lastRunResults: {}, signature: null },
+    hiddenKeys: new Set(),
     hiddenError: null,
-    hiddenLoading: false,
+    isLoadingHidden: false,
     hiddenRequest: null,
     hiddenChangesDuringLoad: new Map(),
     changingKeys: new Set(),
-    showHidden: false,
-    open: new Set(),
+    shouldShowHidden: false,
+    openRowIds: new Set(),
   };
 
   const loadAll = () => {
     runAllChecks();
     loadHiddenFindings();
-    loadFiles();
+    loadUnusedFiles();
     loadInto(slots.storage, life, "/api/storage", drawStorage);
     loadInto(slots.releases, life, "/api/releases", drawReleases);
     loadInto(slots.cron, life, "/api/cron", drawCron);
-    backfill.poll();
-    fileJob.poll();
+    sha256Backfill.poll();
+    fileCheckJob.poll();
   };
 
-  const loadFiles = () => loadInto(slots.files, life, "/api/files", drawFiles);
-  const backfill = backgroundJob({
+  /** Lädt die Liste der unbenutzten Dateien neu */
+  const loadUnusedFiles = () => loadInto(slots.unusedFiles, life, "/api/files", drawUnusedFiles);
+
+  function drawUnusedFiles(fileList) {
+    const unusedFiles = fileList?.unused ?? [];
+    const cleanupButton = createElement(
+      "button",
+      {
+        class: "button danger small",
+        type: "button",
+        title: unusedFilesHint,
+        disabled: unusedFiles.length === 0,
+        onclick: async () => {
+          const isConfirmed = await showConfirmDialog({
+            title: "Unbenutzte Dateien löschen?",
+            message: `${formatPlural(unusedFiles.length, "Datei", "Dateien")} endgültig löschen.`,
+            confirmLabel: "Löschen",
+            isDangerous: true,
+          });
+          if (!isConfirmed || !life.isAlive) return;
+          cleanupButton.disabled = true;
+          cleanupButton.textContent = "Löscht …";
+          try {
+            const cleanupResult = await load("/api/files/cleanup", life, { method: "POST" });
+            if (!life.isAlive) return;
+            loadInto(slots.storage, life, "/api/storage", drawStorage);
+            runDatabaseChecks();
+            await loadUnusedFiles();
+            slots.unusedFiles.prepend(createElement("p", { class: "db-notice", role: "status" }, `${formatPlural(cleanupResult?.removed ?? 0, "Datei", "Dateien")} gelöscht.`));
+          } catch (error) {
+            if (!life.isAlive) return;
+            cleanupButton.disabled = false;
+            cleanupButton.textContent = "Löschen";
+            // Bei wiederholtem Fehler den alten Kasten ersetzen statt zu stapeln
+            slots.unusedFiles.querySelector(":scope > .error-box")?.remove();
+            slots.unusedFiles.prepend(createErrorView(error));
+          }
+        },
+      },
+      "Löschen",
+    );
+    // Fehlende Dateien stehen schon in der Integrität ("Datei fehlt im Bucket")
+    if (!unusedFiles.length) return createElement("p", { class: "muted", title: unusedFilesHint }, "Keine");
+    return createElement(
+      "div",
+      { class: "db-files" },
+      createElement("div", { class: "db-subhead" }, createElement("span", { class: "muted", title: unusedFilesHint }, formatPlural(unusedFiles.length, "Datei", "Dateien")), cleanupButton),
+      createTable(
+        ["Bucket", "Datei"],
+        unusedFiles.map((file) => createElement("tr", {}, createCell(file.bucket), createCell(file.name, { isMonospace: true, className: "db-path" }))),
+      ),
+    );
+  }
+
+  function drawStorage(storageUsage) {
+    const buckets = storageUsage?.buckets ?? [];
+    const largestFiles = storageUsage?.largest ?? [];
+    const bucketNames = { audio: "Audio", sheet_music: "Noten" };
+    return [
+      buckets.length
+        ? createTileRow(
+            buckets.map((bucket) => createTile(bucketNames[bucket.bucket] ?? bucket.bucket, createElement("span", {}, formatBytes(bucket.total_bytes), createElement("small", { class: "muted" }, formatPlural(bucket.file_count, "Datei", "Dateien"))))),
+          )
+        : createEmptyView("Keine Dateien", null),
+      largestFiles.length
+        ? createElement(
+            "details",
+            { class: "db-largest" },
+            createElement("summary", {}, `${largestFiles.length} größte Dateien`),
+            createTable(
+              ["Datei", "Song", { label: "Größe", isNumeric: true }],
+              largestFiles.map((file) =>
+                createElement(
+                  "tr",
+                  {},
+                  createCell(createElement("span", { title: `${file.bucket}/${file.name}` }, file.name), { isMonospace: true, className: "db-path" }),
+                  createCell(file.song_name ? `${file.song_name}${file.table_name ? ` · ${tableNames[file.table_name] ?? file.table_name}` : ""}` : createElement("span", { class: "muted" }, "ohne Zeile")),
+                  createCell(formatBytes(file.bytes), { isNumeric: true }),
+                ),
+              ),
+            ),
+          )
+        : null,
+    ];
+  }
+
+  function drawReleases(pendingReleaseList) {
+    const pendingReleases = [...(pendingReleaseList?.pending ?? [])].sort((left, right) => String(left.release_at).localeCompare(String(right.release_at)));
+    if (!pendingReleases.length) return createElement("p", { class: "muted" }, "Nichts wartet.");
+    // Neue Songs mit Chip am Namen, Kategorie und Umfang als zweite Zeile: so passt die Tabelle in eine halbe Zeile
+    const describeContents = (row) =>
+      [
+        [row.playbacks, "Playback", "Playbacks"],
+        [row.sheet_music, "Noten", "Noten"],
+        [row.count_ins, "Einzähler", "Einzähler"],
+      ]
+        .filter(([count]) => count)
+        .map(([count, singular, plural]) => formatPlural(count, singular, plural))
+        .join(" · ");
+    return createTable(
+      ["Song", "Freigabe"],
+      pendingReleases.map((row) => {
+        const isOverdue = parseDate(row.release_at) && parseDate(row.release_at) < new Date();
+        const details = [row.category_name, describeContents(row)].filter(Boolean).join(" · ");
+        return createElement(
+          "tr",
+          {},
+          createCell(
+            createElement(
+              "span",
+              {},
+              createElement("span", { class: "db-nowrap" }, row.song_name ?? `Song ${row.song_id}`, row.is_new_song ? createElement("span", { class: "chip db-new" }, "Neu") : null),
+              details ? createElement("small", { class: "muted db-category" }, details) : null,
+            ),
+          ),
+          createCell(createElement("span", { class: "db-nowrap" }, createTimeElement(row.release_at), isOverdue ? createElement("span", { class: "db-overdue" }, createStatusChip("warn", "fällig")) : null)),
+        );
+      }),
+    );
+  }
+
+  function drawCron(cronHistory, isFromBalance = false) {
+    const runs = cronHistory?.runs ?? [];
+    cronRuns = runs;
+    if (!isFromBalance) requestAnimationFrame(() => balanceCron());
+    if (!runs.length) return createElement("p", { class: "muted" }, "Noch keine Läufe.");
+    const hasSeveralJobs = new Set(runs.map((run) => run.job_name)).size > 1;
+    const describeCronState = (status) =>
+      ({
+        succeeded: ["ok", "OK"],
+        failed: ["error", "Fehlgeschlagen"],
+        running: ["warn", "Läuft"],
+        starting: ["warn", "Startet"],
+        sending: ["warn", "Läuft"],
+        connecting: ["warn", "Verbindet"],
+      })[status] ?? ["muted", status ?? "Unbekannt"];
+    const latestRun = runs[0];
+    const latestStart = parseDate(latestRun?.started_at);
+    const isStale = latestStart && Date.now() - latestStart.getTime() > 2 * 3600 * 1000;
+    const failureCount = runs.filter((run) => run.status === "failed").length;
+    return [
+      createElement(
+        "p",
+        { class: "db-summary" },
+        isStale ? createStatusChip("warn", "Kein Lauf seit über 2 Std.") : createStatusChip("ok", "Aktiv"),
+        failureCount ? createStatusChip("error", `${formatPlural(failureCount, "Fehlschlag", "Fehlschläge")} / ${runs.length}`) : null,
+      ),
+      createCronTable(runs.slice(0, visibleCronRunCount)),
+      runs.length > visibleCronRunCount
+        ? createElement("details", { class: "viz-table-toggle" }, createElement("summary", {}, `Ältere (${runs.length - visibleCronRunCount})`), createCronTable(runs.slice(visibleCronRunCount)))
+        : null,
+    ];
+
+    // Job nur bei mehreren Jobs, Meldung nur bei Fehlschlag als zweite Zeile unter dem Status
+    function createCronTable(shownRuns) {
+      return createTable(
+        [...(hasSeveralJobs ? ["Job"] : []), "Status", "Start", { label: "Dauer", isNumeric: true }],
+        shownRuns.map((run) => {
+          const [kind, label] = describeCronState(run.status);
+          const messageElement = run.status === "failed" && run.message ? createElement("small", { class: "db-detail db-cron-message mono" }, run.message) : null;
+          return createElement(
+            "tr",
+            {},
+            hasSeveralJobs ? createCell(run.job_name ?? "–", { isMonospace: true }) : null,
+            createCell([createStatusChip(kind, label), messageElement]),
+            createCell(createElement("span", { class: "db-nowrap" }, createTimeElement(run.started_at))),
+            createCell(formatDuration(run.started_at, run.finished_at), { isNumeric: true }),
+          );
+        }),
+        "db-cron-table",
+      );
+    }
+  }
+
+  const sha256Backfill = createBackgroundJob({
     life,
-    slot: slots.checksums,
+    slot: slots.sha256Backfill,
     url: "/api/checksums",
     buttonLabel: "Prüfsummen nachtragen",
     progressLabel: "Prüfsummen",
-    resultView: drawBackfillResult,
+    drawResult: drawSha256BackfillResult,
     // Nach dem Durchgang stimmen Integrität und Dateien nicht mehr
     onFinished: () => {
       runDatabaseChecks();
-      loadFiles();
+      loadUnusedFiles();
     },
   });
-  const fileJob = backgroundJob({
+  const fileCheckJob = createBackgroundJob({
     life,
-    slot: slots.fileJob,
+    slot: slots.fileCheckJob,
     url: "/api/file-checks",
     buttonLabel: "Alle Dateiprüfungen",
     progressLabel: "Dateiprüfungen",
-    resultView: drawFileJobResult,
-    showsLastResult: true,
-    requestBody: () => ({ checks: Object.keys(fileChecks) }),
+    drawResult: drawFileCheckJobResult,
+    shouldShowLastResult: true,
+    buildRequestBody: () => ({ checks: Object.keys(fileChecks) }),
     onProgress: applyFileProgress,
   });
-  const leftColumn = h(
+  const leftColumn = createElement(
     "div",
     { class: "db-stack" },
-    panel({ title: "Wartende Freigaben" }, slots.releases),
-    panel({ title: "Speicher" }, slots.storage),
-    panel({ title: "Unbenutzte Dateien" }, slots.files),
+    createPanel({ title: "Wartende Freigaben" }, slots.releases),
+    createPanel({ title: "Speicher" }, slots.storage),
+    createPanel({ title: "Unbenutzte Dateien" }, slots.unusedFiles),
   );
-  const cronPanel = panel({ title: "Cron-Läufe", className: "db-cron" }, slots.cron);
+  const cronPanel = createPanel({ title: "Cron-Läufe", className: "db-cron" }, slots.cron);
 
   fill(
     container,
-    h(
+    createElement(
       "div",
       { class: "page db-page" },
-      pageTitle("Datenbank"),
-      h(
+      createPageTitle("Datenbank"),
+      createElement(
         "div",
         { class: "grid" },
-        panel({ title: "Prüfungen", wide: true, actions: slots.checksAll }, slots.checks),
+        createPanel({ title: "Prüfungen", isWide: true, actions: slots.checkActions }, slots.checks),
         // Links drei kleine Panels übereinander, rechts die Cron-Läufe. Die Zahl der sichtbaren
         // Läufe richtet sich nach der Höhe links, so enden beide Spalten bündig.
-        h(
+        createElement(
           "div",
           { class: "db-columns" },
           leftColumn,
@@ -1500,39 +1545,52 @@ export function renderDatabase(container, { signal } = {}) {
   );
 
   let cronRuns = [];
-  let cronVisible = cronVisibleRuns;
-  const balance = new ResizeObserver(() => balanceCron());
-  for (const slot of [slots.releases, slots.storage, slots.files]) balance.observe(slot);
-  life.onCleanup(() => balance.disconnect());
+  let visibleCronRunCount = defaultVisibleCronRunCount;
+  const balanceObserver = new ResizeObserver(() => balanceCron());
+  for (const slot of [slots.releases, slots.storage, slots.unusedFiles]) balanceObserver.observe(slot);
+  life.addCleanup(() => balanceObserver.disconnect());
 
   // Zeigt so viele Cron-Läufe, wie neben die linke Spalte passen (mindestens 3)
   function balanceCron(depth = 0) {
-    if (!life.alive || !cronRuns.length) return;
-    const sideBySide = getComputedStyle(leftColumn.parentElement).gridTemplateColumns.split(" ").length > 1;
-    let wanted = cronVisibleRuns;
-    if (sideBySide) {
-      const rows = slots.cron.querySelectorAll(".db-cron-table tbody tr");
-      const rowHeight = rows.length ? rows[0].getBoundingClientRect().height : 0;
+    if (!life.isAlive || !cronRuns.length) return;
+    const isSideBySide = getComputedStyle(leftColumn.parentElement).gridTemplateColumns.split(" ").length > 1;
+    let wantedCount = defaultVisibleCronRunCount;
+    if (isSideBySide) {
+      const cronRows = slots.cron.querySelectorAll(".db-cron-table tbody tr");
+      const rowHeight = cronRows.length ? cronRows[0].getBoundingClientRect().height : 0;
       if (rowHeight > 0) {
         // Beide Spalten sind auf die Zeilenhöhe gestreckt, verglichen werden die natürlichen Höhen
         const leftPanels = [...leftColumn.children];
         const gap = parseFloat(getComputedStyle(leftColumn).rowGap) || 0;
-        const leftNatural = leftPanels.reduce((sum, element) => sum + naturalPanelHeight(element), 0) + gap * Math.max(0, leftPanels.length - 1);
-        const spare = leftNatural - naturalPanelHeight(cronPanel);
+        const leftNaturalHeight = leftPanels.reduce((sum, element) => sum + measureNaturalPanelHeight(element), 0) + gap * Math.max(0, leftPanels.length - 1);
+        const spareHeight = leftNaturalHeight - measureNaturalPanelHeight(cronPanel);
         // Gerundet: der Rest von höchstens einer halben Zeile landet in der längeren Spalte unten
-        wanted = Math.max(3, Math.min(cronRuns.length, cronVisible + Math.round(spare / rowHeight)));
+        wantedCount = Math.max(3, Math.min(cronRuns.length, visibleCronRunCount + Math.round(spareHeight / rowHeight)));
       }
     }
     // Höchstens ein paar Durchgänge, damit unterschiedlich hohe Zeilen nicht hin und her springen
-    if (wanted !== cronVisible && depth < 4) {
-      cronVisible = wanted;
+    if (wantedCount !== visibleCronRunCount && depth < 4) {
+      visibleCronRunCount = wantedCount;
       fill(slots.cron, drawCron({ runs: cronRuns }, true));
       // Nach dem Neuzeichnen kann der Toggle für ältere Läufe wegfallen oder dazukommen
       requestAnimationFrame(() => balanceCron(depth + 1));
     }
   }
 
-  function databaseFinding(row) {
+  /** Startet die Datenbank- und Inhaltsprüfungen, die Dateiprüfungen nicht */
+  function runAllChecks() {
+    runDatabaseChecks();
+    runContentChecks();
+  }
+
+  function runDatabaseChecks() {
+    return runCheckGroup(checkState.database, "/api/integrity", (integrityReport) => ({
+      checkedAt: integrityReport?.checked_at ?? new Date().toISOString(),
+      findings: (integrityReport?.findings ?? []).map(createDatabaseFinding),
+    }));
+  }
+
+  function createDatabaseFinding(row) {
     const finding = {
       ...row,
       kind: "database",
@@ -1541,41 +1599,37 @@ export function renderDatabase(container, { signal } = {}) {
       detail: row.detail ?? "",
       state: null,
     };
-    return { ...finding, key: findingKey(finding) };
+    return { ...finding, key: computeFindingKey(finding) };
   }
 
-  function fileFinding(row) {
-    const songReleaseAt = parseDate(row.song_release_at);
-    const state = row.release_at
-      ? { kind: "coming", release_at: row.release_at }
-      : songReleaseAt && songReleaseAt > new Date()
-        ? { kind: "waiting", release_at: row.song_release_at }
-        : null;
-    const finding = { ...row, kind: "file", check: row.check_name, subject: `${row.table_name}:${row.row_id}`, detail: row.detail ?? "", state };
-    return { ...finding, key: findingKey(finding) };
+  function runContentChecks() {
+    return runCheckGroup(checkState.content, "/api/content", (contentSnapshot) => ({
+      checkedAt: contentSnapshot?.generated_at ?? new Date().toISOString(),
+      findings: evaluateContent(contentSnapshot ?? {}, new Date()),
+    }));
   }
 
-  async function runCheckGroup(group, path, toResult) {
-    if (group.running) {
-      group.queued = true;
+  async function runCheckGroup(group, path, buildResult) {
+    if (group.isRunning) {
+      group.isQueued = true;
       drawChecks();
       return;
     }
-    group.running = true;
+    group.isRunning = true;
     drawChecks();
     try {
       const data = await load(path, life);
-      if (!life.alive) return;
-      Object.assign(group, toResult(data), { error: null });
+      if (!life.isAlive) return;
+      Object.assign(group, buildResult(data), { error: null });
     } catch (error) {
-      if (!life.alive) return;
+      if (!life.isAlive) return;
       group.error = error;
     } finally {
-      if (life.alive) {
-        group.running = false;
-        if (group.queued) {
-          group.queued = false;
-          runCheckGroup(group, path, toResult);
+      if (life.isAlive) {
+        group.isRunning = false;
+        if (group.isQueued) {
+          group.isQueued = false;
+          runCheckGroup(group, path, buildResult);
         } else {
           drawChecks();
         }
@@ -1583,86 +1637,34 @@ export function renderDatabase(container, { signal } = {}) {
     }
   }
 
-  function runDatabaseChecks() {
-    return runCheckGroup(checks.database, "/api/integrity", (data) => ({
-      checkedAt: data?.checked_at ?? new Date().toISOString(),
-      findings: (data?.findings ?? []).map(databaseFinding),
-    }));
-  }
-
-  function runContentChecks() {
-    return runCheckGroup(checks.content, "/api/content", (data) => ({
-      checkedAt: data?.generated_at ?? new Date().toISOString(),
-      findings: evaluateContent(data ?? {}, new Date()),
-    }));
-  }
-
-  function runAllChecks() {
-    runDatabaseChecks();
-    runContentChecks();
-  }
-
-  function setHidden(key, hidden) {
-    if (hidden) checks.hidden.add(key);
-    else checks.hidden.delete(key);
-    if (checks.hiddenLoading) checks.hiddenChangesDuringLoad.set(key, hidden);
-  }
-
   function loadHiddenFindings() {
-    checks.hiddenRequest ??= fetchHiddenFindings().finally(() => {
-      checks.hiddenRequest = null;
+    checkState.hiddenRequest ??= fetchHiddenFindings().finally(() => {
+      checkState.hiddenRequest = null;
     });
-    return checks.hiddenRequest;
+    return checkState.hiddenRequest;
   }
 
   async function fetchHiddenFindings() {
-    checks.hiddenLoading = true;
-    checks.hiddenChangesDuringLoad.clear();
+    checkState.isLoadingHidden = true;
+    checkState.hiddenChangesDuringLoad.clear();
     try {
-      const data = await load("/api/hidden-findings", life);
-      if (!life.alive) return;
-      const hidden = new Set((data?.hidden ?? []).map((entry) => entry.key));
-      for (const [key, isHidden] of checks.hiddenChangesDuringLoad) {
-        if (isHidden) hidden.add(key);
-        else hidden.delete(key);
+      const hiddenFindings = await load("/api/hidden-findings", life);
+      if (!life.isAlive) return;
+      const hiddenKeys = new Set((hiddenFindings?.hidden ?? []).map((entry) => entry.key));
+      for (const [key, isHidden] of checkState.hiddenChangesDuringLoad) {
+        if (isHidden) hiddenKeys.add(key);
+        else hiddenKeys.delete(key);
       }
-      checks.hidden = hidden;
-      checks.hiddenError = null;
+      checkState.hiddenKeys = hiddenKeys;
+      checkState.hiddenError = null;
     } catch (error) {
-      if (!life.alive) return;
-      checks.hiddenError = error;
+      if (!life.isAlive) return;
+      checkState.hiddenError = error;
     } finally {
-      checks.hiddenLoading = false;
-      checks.hiddenChangesDuringLoad.clear();
+      checkState.isLoadingHidden = false;
+      checkState.hiddenChangesDuringLoad.clear();
     }
     drawChecks();
-  }
-
-  async function toggleHidden(finding) {
-    const key = finding.key;
-    if (checks.changingKeys.has(key)) return;
-    const hide = !checks.hidden.has(key);
-    checks.changingKeys.add(key);
-    setHidden(key, hide);
-    checks.hiddenError = null;
-    drawChecks();
-    try {
-      if (hide) await load("/api/hidden-findings", life, { method: "POST", body: { key, check_name: finding.check } });
-      else await load(`/api/hidden-findings/${key}`, life, { method: "DELETE" });
-    } catch (error) {
-      if (!life.alive || (!hide && error?.code === "not_found")) return;
-      setHidden(key, !hide);
-      checks.hiddenError = error;
-    } finally {
-      checks.changingKeys.delete(key);
-      if (life.alive) drawChecks();
-    }
-  }
-
-  function fileResults(results) {
-    return Object.fromEntries(
-      Object.entries(results ?? {}).map(([name, result]) => [name, { ...result, findings: (result.findings ?? []).map(fileFinding) }]),
-    );
   }
 
   function applyFileProgress(progress) {
@@ -1674,90 +1676,349 @@ export function renderDatabase(container, { signal } = {}) {
       Object.values(progress?.results ?? {}).map((result) => result.finished_at),
       Object.values(progress?.last_run_results ?? {}).map((result) => result.finished_at),
     ]);
-    if (signature === checks.files.signature) return;
-    checks.files.signature = signature;
-    checks.files.progress = progress;
-    if (progress?.results) checks.files.results = fileResults(progress.results);
-    if (progress?.last_run_results) checks.files.lastRun = fileResults(progress.last_run_results);
+    if (signature === checkState.files.signature) return;
+    checkState.files.signature = signature;
+    checkState.files.progress = progress;
+    if (progress?.results) checkState.files.results = convertFileResults(progress.results);
+    if (progress?.last_run_results) checkState.files.lastRunResults = convertFileResults(progress.last_run_results);
     drawChecks();
   }
 
-  function drawFileJobResult(progress) {
-    const parts = [`${plural(progress.done - progress.failed, "Datei", "Dateien")} geprüft`];
-    if (progress.failed) parts.push(`${numberFormat.format(progress.failed)} nicht abrufbar oder nicht in R2`);
-    if (progress.aborted) parts.push(`abgebrochen: ${fileCheckAbortReasons[progress.aborted] ?? progress.aborted}`);
-    return h("p", { class: "muted", role: "status" }, `${parts.join(", ")} · `, timeElement(progress.finished_at));
+  /** Wandelt die Ergebnisse je Dateiprüfung um, jeder Fund bekommt Zustand und Schlüssel */
+  function convertFileResults(results) {
+    return Object.fromEntries(
+      Object.entries(results ?? {}).map(([name, result]) => [name, { ...result, findings: (result.findings ?? []).map(createFileFinding) }]),
+    );
   }
 
-  function missingText(result) {
-    return result.missing ? `${plural(result.missing, "Datei fehlt", "Dateien fehlen")} in R2 (siehe „Datei fehlt im Bucket“)` : null;
+  function createFileFinding(row) {
+    const songReleaseAt = parseDate(row.song_release_at);
+    const findingState = row.release_at
+      ? { kind: "coming", release_at: row.release_at }
+      : songReleaseAt && songReleaseAt > new Date()
+        ? { kind: "waiting", release_at: row.song_release_at }
+        : null;
+    const finding = { ...row, kind: "file", check: row.check_name, subject: `${row.table_name}:${row.row_id}`, detail: row.detail ?? "", state: findingState };
+    return { ...finding, key: computeFindingKey(finding) };
   }
 
-  function incompleteNote(result, olderResultShown) {
-    const unreachable = (result.failed ?? 0) - (result.missing ?? 0);
-    const parts = [`${numberFormat.format(result.checked)} von ${numberFormat.format(result.total)} geprüft`];
-    if (unreachable > 0) parts.push(`${numberFormat.format(unreachable)} nicht abrufbar`);
-    if (result.missing) parts.push(missingText(result));
-    if (result.aborted) parts.push(`abgebrochen: ${fileCheckAbortReasons[result.aborted] ?? result.aborted}`);
-    if (olderResultShown) parts.push(`${plural(result.findings?.length ?? 0, "Fund", "Funde")} im abgebrochenen Lauf`);
-    return [`Letzter Durchgang unvollständig (${parts.join(", ")}) · `, timeElement(result.finished_at)];
+  function drawSha256BackfillResult(progress) {
+    const addedCount = progress.done - progress.failed;
+    return createElement(
+      "p",
+      { class: "muted", role: "status" },
+      progress.total === 0
+        ? "Alle vorhanden."
+        : `${addedCount} nachgetragen${progress.failed ? `, ${progress.failed} fehlgeschlagen` : ""}.`,
+    );
   }
 
-  function groupRowState(group, name, run) {
+  function drawFileCheckJobResult(progress) {
+    const phrases = [`${formatPlural(progress.done - progress.failed, "Datei", "Dateien")} geprüft`];
+    if (progress.failed) phrases.push(`${numberFormat.format(progress.failed)} nicht abrufbar oder nicht in R2`);
+    if (progress.aborted) phrases.push(`abgebrochen: ${fileCheckAbortReasons[progress.aborted] ?? progress.aborted}`);
+    return createElement("p", { class: "muted", role: "status" }, `${phrases.join(", ")} · `, createTimeElement(progress.finished_at));
+  }
+
+  function drawChecks() {
+    if (!life.isAlive) return;
+    const focusSnapshot = captureFocus();
+    const knownDatabaseChecks = Object.entries(integrityChecks);
+    for (const finding of checkState.database.findings ?? []) {
+      if (!knownDatabaseChecks.some(([name]) => name === finding.check)) {
+        knownDatabaseChecks.push([finding.check, { title: finding.check }]);
+      }
+    }
+    const groups = [
+      {
+        kind: "database",
+        title: "Datenbank",
+        error: checkState.database.error,
+        retry: runDatabaseChecks,
+        models: knownDatabaseChecks.map(([name, description]) => {
+          const rowState = createGroupRowState(checkState.database, name, runDatabaseChecks);
+          if (name === "missing_sha256") rowState.extraAction = slots.sha256Backfill;
+          return createRowModel("database", name, description, rowState);
+        }),
+      },
+      {
+        kind: "content",
+        title: "Inhalt",
+        error: checkState.content.error,
+        retry: runContentChecks,
+        models: contentCheckNames.map((name) =>
+          createRowModel("content", name, contentChecks[name] ?? { title: name }, createGroupRowState(checkState.content, name, runContentChecks)),
+        ),
+      },
+      {
+        kind: "file",
+        title: "Dateien",
+        headerContent: slots.fileCheckJob,
+        models: Object.entries(fileChecks).map(([name, description]) => createRowModel("file", name, description, createFileRowState(name))),
+      },
+    ];
+    const models = groups.flatMap((group) => group.models);
+    const errorCount = models.reduce((sum, model) => sum + model.errorCount, 0);
+    const warningCount = models.reduce((sum, model) => sum + model.warningCount, 0);
+    const hiddenCount = models.reduce((sum, model) => sum + model.allFindings.length - model.visibleFindings.length, 0);
+    const isRunning = checkState.database.isRunning || checkState.content.isRunning;
+    const neutralStatus = createHeaderStatus(groups);
+    fill(
+      slots.checkActions,
+      errorCount ? createStatusChip("error", formatPlural(errorCount, "Fehler", "Fehler")) : (neutralStatus ?? createStatusChip("ok", "Keine Fehler")),
+      errorCount && neutralStatus ? neutralStatus : null,
+      warningCount ? createStatusChip("warn", formatPlural(warningCount, "Warnung", "Warnungen")) : null,
+      hiddenCount || checkState.shouldShowHidden
+        ? createElement(
+            "button",
+            {
+              class: "button small",
+              type: "button",
+              "data-focus-key": "show-hidden",
+              "aria-pressed": String(checkState.shouldShowHidden),
+              onclick: () => {
+                checkState.shouldShowHidden = !checkState.shouldShowHidden;
+                drawChecks();
+              },
+            },
+            `Ausgeblendete zeigen (${numberFormat.format(hiddenCount)})`,
+          )
+        : null,
+      createElement(
+        "button",
+        {
+          class: "button small primary",
+          type: "button",
+          "data-focus-key": "run-all",
+          "aria-label": isRunning ? "Läuft: Alle prüfen" : "Alle prüfen",
+          onclick: runAllChecks,
+        },
+        isRunning ? "Läuft …" : "Alle prüfen",
+      ),
+    );
+    fill(
+      slots.checks,
+      checkState.hiddenError ? createErrorView(checkState.hiddenError, loadHiddenFindings) : null,
+      groups.map((group) =>
+        createElement(
+          "section",
+          { class: "db-check-group" },
+          createElement("div", { class: "db-subhead" }, createElement("h3", {}, group.title), group.headerContent ?? null),
+          group.error ? createErrorView(group.error, group.retry) : null,
+          createElement("div", { class: "db-findings" }, [...group.models].sort((left, right) => left.rank - right.rank).map(createCheckRow)),
+        ),
+      ),
+    );
+    restoreFocus(focusSnapshot);
+  }
+
+  function captureFocus() {
+    const activeElement = document.activeElement;
+    if (!activeElement || !(slots.checks.contains(activeElement) || slots.checkActions.contains(activeElement))) return null;
     return {
-      running: group.running,
+      element: activeElement,
+      keys: [activeElement.getAttribute("data-focus-key"), ...(activeElement.getAttribute("data-focus-fallback") ?? "").split(" ")].filter(Boolean),
+    };
+  }
+
+  function createGroupRowState(group, name, runCheck) {
+    return {
+      isRunning: group.isRunning,
       error: group.error,
       checkedAt: group.checkedAt,
       findings: group.findings ? group.findings.filter((finding) => finding.check === name) : null,
-      blocked: false,
-      run,
+      isBlocked: false,
+      runCheck,
     };
   }
 
-  function fileRowState(name) {
-    const progress = checks.files.progress;
-    const complete = checks.files.results[name] ?? null;
-    const lastRun = checks.files.lastRun[name] ?? null;
-    const incomplete = lastRun && !lastRun.complete && (!complete || String(lastRun.finished_at) > String(complete.finished_at)) ? lastRun : null;
-    const shown = complete ?? incomplete;
+  function createRowModel(kind, name, description, rowState) {
+    const allFindings = rowState.findings ?? [];
+    const visibleFindings = allFindings.filter((finding) => !checkState.hiddenKeys.has(finding.key));
+    const errorCount = visibleFindings.filter((finding) => finding.severity === "error").length;
+    const warningCount = visibleFindings.length - errorCount;
+    return { kind, name, description, rowState, allFindings, visibleFindings, errorCount, warningCount, rank: errorCount ? 0 : warningCount ? 1 : 2 };
+  }
+
+  function createFileRowState(name) {
+    const progress = checkState.files.progress;
+    const completeResult = checkState.files.results[name] ?? null;
+    const lastRunResult = checkState.files.lastRunResults[name] ?? null;
+    const incompleteResult =
+      lastRunResult && !lastRunResult.complete && (!completeResult || String(lastRunResult.finished_at) > String(completeResult.finished_at)) ? lastRunResult : null;
+    const shownResult = completeResult ?? incompleteResult;
     let note = null;
-    if (incomplete) {
-      note = incompleteNote(incomplete, complete != null);
-    } else if (shown) {
-      const parts = [
-        shown.skipped ? `${plural(shown.skipped, "Datei", "Dateien")} ohne Prüfsumme übersprungen` : null,
-        missingText(shown),
+    if (incompleteResult) {
+      note = describeIncompleteRun(incompleteResult, completeResult != null);
+    } else if (shownResult) {
+      const phrases = [
+        shownResult.skipped ? `${formatPlural(shownResult.skipped, "Datei", "Dateien")} ohne Prüfsumme übersprungen` : null,
+        describeMissingFiles(shownResult),
       ].filter(Boolean);
-      note = parts.length ? parts.join(", ") : null;
+      note = phrases.length ? phrases.join(", ") : null;
     }
     return {
-      running: Boolean(progress?.running) && (progress.checks ?? []).includes(name),
+      isRunning: Boolean(progress?.running) && (progress.checks ?? []).includes(name),
       error: null,
-      checkedAt: shown?.finished_at ?? null,
-      findings: shown ? shown.findings : null,
+      checkedAt: shownResult?.finished_at ?? null,
+      findings: shownResult ? shownResult.findings : null,
       note,
-      blocked: Boolean(progress?.running),
-      run: () => fileJob.start({ checks: [name] }),
+      isBlocked: Boolean(progress?.running),
+      runCheck: () => fileCheckJob.start({ checks: [name] }),
     };
   }
 
-  function rowModel(kind, name, info, state) {
-    const all = state.findings ?? [];
-    const visible = all.filter((finding) => !checks.hidden.has(finding.key));
-    const errors = visible.filter((finding) => finding.severity === "error").length;
-    const warnings = visible.length - errors;
-    return { kind, name, info, state, all, visible, errors, warnings, rank: errors ? 0 : warnings ? 1 : 2 };
+  function describeIncompleteRun(runResult, isOlderResultShown) {
+    const unreachableCount = (runResult.failed ?? 0) - (runResult.missing ?? 0);
+    const phrases = [`${numberFormat.format(runResult.checked)} von ${numberFormat.format(runResult.total)} geprüft`];
+    if (unreachableCount > 0) phrases.push(`${numberFormat.format(unreachableCount)} nicht abrufbar`);
+    if (runResult.missing) phrases.push(describeMissingFiles(runResult));
+    if (runResult.aborted) phrases.push(`abgebrochen: ${fileCheckAbortReasons[runResult.aborted] ?? runResult.aborted}`);
+    if (isOlderResultShown) phrases.push(`${formatPlural(runResult.findings?.length ?? 0, "Fund", "Funde")} im abgebrochenen Lauf`);
+    return [`Letzter Durchgang unvollständig (${phrases.join(", ")}) · `, createTimeElement(runResult.finished_at)];
   }
 
-  function hideButton(finding, title, fallbackFocusKey) {
-    const hidden = checks.hidden.has(finding.key);
-    const label = hidden ? "Einblenden" : "Ausblenden";
-    return h(
+  /** Beschreibt die in R2 fehlenden Dateien von [runResult], null wenn keine fehlen */
+  function describeMissingFiles(runResult) {
+    return runResult.missing ? `${formatPlural(runResult.missing, "Datei fehlt", "Dateien fehlen")} in R2 (siehe „Datei fehlt im Bucket“)` : null;
+  }
+
+  function createHeaderStatus(groups) {
+    const hasFileResults = Object.keys(checkState.files.results).length > 0 || Object.keys(checkState.files.lastRunResults).length > 0;
+    if (checkState.database.isRunning || checkState.content.isRunning || checkState.files.progress?.running) return createStatusChip("muted", "Läuft …");
+    const isIncomplete =
+      groups.some((group) => group.error) ||
+      checkState.database.findings == null ||
+      checkState.content.findings == null ||
+      Boolean(checkState.files.progress?.error) ||
+      (hasFileResults && Object.values(checkState.files.lastRunResults).some((result) => !result.complete));
+    if (isIncomplete) return createStatusChip("muted", "Unvollständig");
+    return null;
+  }
+
+  function createCheckRow(model) {
+    const { kind, name, description, rowState } = model;
+    const rowId = `${kind}:${name}`;
+    const shownFindings = checkState.shouldShowHidden ? model.allFindings : model.visibleFindings;
+    const hiddenCount = model.allFindings.length - model.visibleFindings.length;
+    const isOpen = checkState.openRowIds.has(rowId) && shownFindings.length > 0;
+    const tableId = `db-check-${kind}-${name}`;
+    let statusElement;
+    if (rowState.isRunning) statusElement = createStatusChip("muted", "Läuft …");
+    else if (rowState.error) statusElement = createStatusChip("error", "Fehlgeschlagen");
+    else if (rowState.findings == null) statusElement = createStatusChip("muted", "Nicht geprüft");
+    else if (model.errorCount) statusElement = createStatusChip("error", formatPlural(model.errorCount, "Fehler", "Fehler"));
+    else if (model.warningCount) statusElement = createStatusChip("warn", formatPlural(model.warningCount, "Warnung", "Warnungen"));
+    else statusElement = createStatusChip("ok", "OK");
+    const severity = model.errorCount ? "error" : model.warningCount ? "warning" : null;
+    return createElement(
+      "div",
+      { class: `db-finding db-check${severity ? ` db-finding-${severity}` : ""}` },
+      createElement(
+        "div",
+        { class: "db-check-head" },
+        statusElement,
+        model.errorCount && model.warningCount ? createStatusChip("warn", formatPlural(model.warningCount, "Warnung", "Warnungen")) : null,
+        createElement("span", { class: "db-finding-title" }, description.title),
+        hiddenCount ? createElement("span", { class: "chip muted" }, `${numberFormat.format(hiddenCount)} ausgeblendet`) : null,
+        description.text ? createElement("span", { class: "muted db-finding-text" }, description.text) : null,
+        createElement(
+          "span",
+          { class: "db-check-actions" },
+          rowState.checkedAt ? createElement("span", { class: "muted db-check-time" }, "geprüft ", createTimeElement(rowState.checkedAt)) : null,
+          rowState.extraAction ?? null,
+          shownFindings.length
+            ? createElement(
+                "button",
+                {
+                  class: "button small",
+                  type: "button",
+                  "data-focus-key": `toggle:${rowId}`,
+                  "data-focus-fallback": `run:${rowId}`,
+                  "aria-expanded": String(isOpen),
+                  "aria-controls": isOpen ? tableId : null,
+                  "aria-label": `${isOpen ? "Zuklappen" : formatPlural(shownFindings.length, "Fund", "Funde")}: ${description.title}`,
+                  onclick: () => {
+                    if (checkState.openRowIds.has(rowId)) checkState.openRowIds.delete(rowId);
+                    else checkState.openRowIds.add(rowId);
+                    drawChecks();
+                  },
+                },
+                isOpen ? "Zuklappen" : formatPlural(shownFindings.length, "Fund", "Funde"),
+              )
+            : null,
+          createElement(
+            "button",
+            {
+              class: "button small",
+              type: "button",
+              disabled: rowState.isBlocked,
+              "data-focus-key": `run:${rowId}`,
+              "aria-label": `${rowState.isRunning ? "Läuft" : "Prüfen"}: ${description.title}`,
+              onclick: () => rowState.runCheck(),
+            },
+            rowState.isRunning ? "Läuft …" : "Prüfen",
+          ),
+        ),
+      ),
+      rowState.note ? createElement("p", { class: "muted db-check-note" }, rowState.note) : null,
+      isOpen ? createElement("div", { id: tableId, class: "db-check-findings" }, createFindingTable(model, shownFindings)) : null,
+    );
+  }
+
+  function createFindingTable(model, findings) {
+    /** Erzeugt die Song-Zelle, ohne Songnamen mit der Song-ID */
+    const createSongCell = (finding) => createCell(finding.song_name ?? (finding.song_id != null ? `Song ${finding.song_id}` : "–"));
+    const actionHeader = { label: createElement("span", { class: "visually-hidden" }, "Aktion") };
+    const headers = {
+      database: ["Song", "Tabelle", { label: "ID", isNumeric: true }, "Detail", actionHeader],
+      content: ["Song", "Stand", "Betroffen", "Detail", actionHeader],
+      file: ["Song", "Stand", "Datei", "Detail", actionHeader],
+    }[model.kind];
+    const createKindCells = (finding) => {
+      if (model.kind === "database") {
+        return [
+          createSongCell(finding),
+          createCell(tableNames[finding.table_name] ?? finding.table_name ?? "–"),
+          createCell(finding.row_id != null ? String(finding.row_id) : "–", { isNumeric: true, isMonospace: true }),
+        ];
+      }
+      if (model.kind === "content") return [createSongCell(finding), createCell(createFindingStateChip(finding.state)), createCell(finding.target)];
+      return [
+        createSongCell(finding),
+        createCell(createFindingStateChip(finding.state)),
+        createCell([
+          `${tableNames[finding.table_name] ?? finding.table_name} ${finding.row_id}`,
+          createElement("small", { class: "mono db-path db-file-path" }, `${finding.bucket}/${finding.path}`),
+        ]),
+      ];
+    };
+    return createTable(
+      headers,
+      findings.map((finding) =>
+        createElement(
+          "tr",
+          { class: checkState.hiddenKeys.has(finding.key) ? "db-hidden" : null },
+          createKindCells(finding),
+          createCell(finding.usage ? `${finding.detail} · ${finding.usage}` : finding.detail, { className: "db-detail" }),
+          createCell(createHideButton(finding, model.description.title, `toggle:${model.kind}:${model.name} run:${model.kind}:${model.name}`), {
+            className: "db-hide",
+          }),
+        ),
+      ),
+      `db-finding-table db-finding-table-${model.kind}`,
+    );
+  }
+
+  function createHideButton(finding, title, fallbackFocusKey) {
+    const isHidden = checkState.hiddenKeys.has(finding.key);
+    const label = isHidden ? "Einblenden" : "Ausblenden";
+    return createElement(
       "button",
       {
         class: "button small",
         type: "button",
-        "aria-busy": checks.changingKeys.has(finding.key) ? "true" : null,
+        "aria-busy": checkState.changingKeys.has(finding.key) ? "true" : null,
         "data-focus-key": `hide:${finding.key}`,
         "data-focus-fallback": fallbackFocusKey,
         "aria-label": `${label}: ${title}, ${finding.song_name ?? finding.target ?? ""} ${finding.detail}`.trim(),
@@ -1767,137 +2028,42 @@ export function renderDatabase(container, { signal } = {}) {
     );
   }
 
-  function findingTable(model, findings) {
-    const songCell = (finding) => cell(finding.song_name ?? (finding.song_id != null ? `Song ${finding.song_id}` : "–"));
-    const actionHeader = { label: h("span", { class: "visually-hidden" }, "Aktion") };
-    const headers = {
-      database: ["Song", "Tabelle", { label: "ID", numeric: true }, "Detail", actionHeader],
-      content: ["Song", "Stand", "Betroffen", "Detail", actionHeader],
-      file: ["Song", "Stand", "Datei", "Detail", actionHeader],
-    }[model.kind];
-    const cells = (finding) => {
-      if (model.kind === "database") {
-        return [
-          songCell(finding),
-          cell(tableNames[finding.table_name] ?? finding.table_name ?? "–"),
-          cell(finding.row_id != null ? String(finding.row_id) : "–", { numeric: true, mono: true }),
-        ];
-      }
-      if (model.kind === "content") return [songCell(finding), cell(findingStateChip(finding.state)), cell(finding.target)];
-      return [
-        songCell(finding),
-        cell(findingStateChip(finding.state)),
-        cell([
-          `${tableNames[finding.table_name] ?? finding.table_name} ${finding.row_id}`,
-          h("small", { class: "mono db-path db-file-path" }, `${finding.bucket}/${finding.path}`),
-        ]),
-      ];
-    };
-    return table(
-      headers,
-      findings.map((finding) =>
-        h(
-          "tr",
-          { class: checks.hidden.has(finding.key) ? "db-hidden" : null },
-          cells(finding),
-          cell(finding.usage ? `${finding.detail} · ${finding.usage}` : finding.detail, { className: "db-detail" }),
-          cell(hideButton(finding, model.info.title, `toggle:${model.kind}:${model.name} run:${model.kind}:${model.name}`), {
-            className: "db-hide",
-          }),
-        ),
-      ),
-      `db-finding-table db-finding-table-${model.kind}`,
-    );
+  async function toggleHidden(finding) {
+    const key = finding.key;
+    if (checkState.changingKeys.has(key)) return;
+    const shouldHide = !checkState.hiddenKeys.has(key);
+    checkState.changingKeys.add(key);
+    setHidden(key, shouldHide);
+    checkState.hiddenError = null;
+    drawChecks();
+    try {
+      if (shouldHide) await load("/api/hidden-findings", life, { method: "POST", body: { key, check_name: finding.check } });
+      else await load(`/api/hidden-findings/${key}`, life, { method: "DELETE" });
+    } catch (error) {
+      if (!life.isAlive || (!shouldHide && error?.code === "not_found")) return;
+      setHidden(key, !shouldHide);
+      checkState.hiddenError = error;
+    } finally {
+      checkState.changingKeys.delete(key);
+      if (life.isAlive) drawChecks();
+    }
   }
 
-  function checkRowView(model) {
-    const { kind, name, info, state } = model;
-    const id = `${kind}:${name}`;
-    const shown = checks.showHidden ? model.all : model.visible;
-    const hiddenCount = model.all.length - model.visible.length;
-    const open = checks.open.has(id) && shown.length > 0;
-    const tableId = `db-check-${kind}-${name}`;
-    let status;
-    if (state.running) status = statusChip("muted", "Läuft …");
-    else if (state.error) status = statusChip("error", "Fehlgeschlagen");
-    else if (state.findings == null) status = statusChip("muted", "Nicht geprüft");
-    else if (model.errors) status = statusChip("error", plural(model.errors, "Fehler", "Fehler"));
-    else if (model.warnings) status = statusChip("warn", plural(model.warnings, "Warnung", "Warnungen"));
-    else status = statusChip("ok", "OK");
-    const severity = model.errors ? "error" : model.warnings ? "warning" : null;
-    return h(
-      "div",
-      { class: `db-finding db-check${severity ? ` db-finding-${severity}` : ""}` },
-      h(
-        "div",
-        { class: "db-check-head" },
-        status,
-        model.errors && model.warnings ? statusChip("warn", plural(model.warnings, "Warnung", "Warnungen")) : null,
-        h("span", { class: "db-finding-title" }, info.title),
-        hiddenCount ? h("span", { class: "chip muted" }, `${numberFormat.format(hiddenCount)} ausgeblendet`) : null,
-        info.text ? h("span", { class: "muted db-finding-text" }, info.text) : null,
-        h(
-          "span",
-          { class: "db-check-actions" },
-          state.checkedAt ? h("span", { class: "muted db-check-time" }, "geprüft ", timeElement(state.checkedAt)) : null,
-          state.extra ?? null,
-          shown.length
-            ? h(
-                "button",
-                {
-                  class: "button small",
-                  type: "button",
-                  "data-focus-key": `toggle:${id}`,
-                  "data-focus-fallback": `run:${id}`,
-                  "aria-expanded": String(open),
-                  "aria-controls": open ? tableId : null,
-                  "aria-label": `${open ? "Zuklappen" : plural(shown.length, "Fund", "Funde")}: ${info.title}`,
-                  onclick: () => {
-                    if (checks.open.has(id)) checks.open.delete(id);
-                    else checks.open.add(id);
-                    drawChecks();
-                  },
-                },
-                open ? "Zuklappen" : plural(shown.length, "Fund", "Funde"),
-              )
-            : null,
-          h(
-            "button",
-            {
-              class: "button small",
-              type: "button",
-              disabled: state.blocked,
-              "data-focus-key": `run:${id}`,
-              "aria-label": `${state.running ? "Läuft" : "Prüfen"}: ${info.title}`,
-              onclick: () => state.run(),
-            },
-            state.running ? "Läuft …" : "Prüfen",
-          ),
-        ),
-      ),
-      state.note ? h("p", { class: "muted db-check-note" }, state.note) : null,
-      open ? h("div", { id: tableId, class: "db-check-findings" }, findingTable(model, shown)) : null,
-    );
+  function setHidden(key, isHidden) {
+    if (isHidden) checkState.hiddenKeys.add(key);
+    else checkState.hiddenKeys.delete(key);
+    if (checkState.isLoadingHidden) checkState.hiddenChangesDuringLoad.set(key, isHidden);
   }
 
-  function focusedElement() {
-    const active = document.activeElement;
-    if (!active || !(slots.checks.contains(active) || slots.checksAll.contains(active))) return null;
-    return {
-      element: active,
-      keys: [active.getAttribute("data-focus-key"), ...(active.getAttribute("data-focus-fallback") ?? "").split(" ")].filter(Boolean),
-    };
-  }
-
-  function restoreFocus(focused) {
-    if (!focused) return;
-    if (!focused.element.disabled && (slots.checks.contains(focused.element) || slots.checksAll.contains(focused.element))) {
-      if (document.activeElement !== focused.element) focused.element.focus();
+  function restoreFocus(focusSnapshot) {
+    if (!focusSnapshot) return;
+    if (!focusSnapshot.element.disabled && (slots.checks.contains(focusSnapshot.element) || slots.checkActions.contains(focusSnapshot.element))) {
+      if (document.activeElement !== focusSnapshot.element) focusSnapshot.element.focus();
       return;
     }
-    for (const key of focused.keys) {
+    for (const key of focusSnapshot.keys) {
       const selector = `[data-focus-key="${CSS.escape(key)}"]`;
-      const target = slots.checks.querySelector(selector) ?? slots.checksAll.querySelector(selector);
+      const target = slots.checks.querySelector(selector) ?? slots.checkActions.querySelector(selector);
       if (target && !target.disabled) {
         target.focus();
         return;
@@ -1905,370 +2071,241 @@ export function renderDatabase(container, { signal } = {}) {
     }
   }
 
-  function headerStatus(groups) {
-    const fileResultsPresent = Object.keys(checks.files.results).length > 0 || Object.keys(checks.files.lastRun).length > 0;
-    if (checks.database.running || checks.content.running || checks.files.progress?.running) return statusChip("muted", "Läuft …");
-    const incomplete =
-      groups.some((group) => group.error) ||
-      checks.database.findings == null ||
-      checks.content.findings == null ||
-      Boolean(checks.files.progress?.error) ||
-      (fileResultsPresent && Object.values(checks.files.lastRun).some((result) => !result.complete));
-    if (incomplete) return statusChip("muted", "Unvollständig");
-    return null;
-  }
-
-  function drawChecks() {
-    if (!life.alive) return;
-    const focused = focusedElement();
-    const knownDatabaseChecks = Object.entries(integrityChecks);
-    for (const finding of checks.database.findings ?? []) {
-      if (!knownDatabaseChecks.some(([name]) => name === finding.check)) {
-        knownDatabaseChecks.push([finding.check, { title: finding.check }]);
-      }
-    }
-    const groups = [
-      {
-        kind: "database",
-        title: "Datenbank",
-        error: checks.database.error,
-        retry: runDatabaseChecks,
-        models: knownDatabaseChecks.map(([name, info]) => {
-          const state = groupRowState(checks.database, name, runDatabaseChecks);
-          if (name === "missing_sha256") state.extra = slots.checksums;
-          return rowModel("database", name, info, state);
-        }),
-      },
-      {
-        kind: "content",
-        title: "Inhalt",
-        error: checks.content.error,
-        retry: runContentChecks,
-        models: contentCheckNames.map((name) =>
-          rowModel("content", name, contentChecks[name] ?? { title: name }, groupRowState(checks.content, name, runContentChecks)),
-        ),
-      },
-      {
-        kind: "file",
-        title: "Dateien",
-        head: slots.fileJob,
-        models: Object.entries(fileChecks).map(([name, info]) => rowModel("file", name, info, fileRowState(name))),
-      },
-    ];
-    const models = groups.flatMap((group) => group.models);
-    const errors = models.reduce((sum, model) => sum + model.errors, 0);
-    const warnings = models.reduce((sum, model) => sum + model.warnings, 0);
-    const hiddenCount = models.reduce((sum, model) => sum + model.all.length - model.visible.length, 0);
-    const running = checks.database.running || checks.content.running;
-    const neutralStatus = headerStatus(groups);
-    fill(
-      slots.checksAll,
-      errors ? statusChip("error", plural(errors, "Fehler", "Fehler")) : (neutralStatus ?? statusChip("ok", "Keine Fehler")),
-      errors && neutralStatus ? neutralStatus : null,
-      warnings ? statusChip("warn", plural(warnings, "Warnung", "Warnungen")) : null,
-      hiddenCount || checks.showHidden
-        ? h(
-            "button",
-            {
-              class: "button small",
-              type: "button",
-              "data-focus-key": "show-hidden",
-              "aria-pressed": String(checks.showHidden),
-              onclick: () => {
-                checks.showHidden = !checks.showHidden;
-                drawChecks();
-              },
-            },
-            `Ausgeblendete zeigen (${numberFormat.format(hiddenCount)})`,
-          )
-        : null,
-      h(
-        "button",
-        {
-          class: "button small primary",
-          type: "button",
-          "data-focus-key": "run-all",
-          "aria-label": running ? "Läuft: Alle prüfen" : "Alle prüfen",
-          onclick: runAllChecks,
-        },
-        running ? "Läuft …" : "Alle prüfen",
-      ),
-    );
-    fill(
-      slots.checks,
-      checks.hiddenError ? errorView(checks.hiddenError, loadHiddenFindings) : null,
-      groups.map((group) =>
-        h(
-          "section",
-          { class: "db-check-group" },
-          h("div", { class: "db-subhead" }, h("h3", {}, group.title), group.head ?? null),
-          group.error ? errorView(group.error, group.retry) : null,
-          h("div", { class: "db-findings" }, [...group.models].sort((left, right) => left.rank - right.rank).map(checkRowView)),
-        ),
-      ),
-    );
-    restoreFocus(focused);
-  }
-
-  function drawFiles(data) {
-    const unused = data?.unused ?? [];
-    const cleanup = h(
-      "button",
-      {
-        class: "button danger small",
-        type: "button",
-        title: unusedHint,
-        disabled: unused.length === 0,
-        onclick: async () => {
-          const confirmed = await confirmDialog({
-            title: "Unbenutzte Dateien löschen?",
-            message: `${plural(unused.length, "Datei", "Dateien")} endgültig löschen.`,
-            confirmLabel: "Löschen",
-            danger: true,
-          });
-          if (!confirmed || !life.alive) return;
-          cleanup.disabled = true;
-          cleanup.textContent = "Löscht …";
-          try {
-            const result = await load("/api/files/cleanup", life, { method: "POST" });
-            if (!life.alive) return;
-            loadInto(slots.storage, life, "/api/storage", drawStorage);
-            runDatabaseChecks();
-            await loadFiles();
-            slots.files.prepend(h("p", { class: "db-notice", role: "status" }, `${plural(result?.removed ?? 0, "Datei", "Dateien")} gelöscht.`));
-          } catch (error) {
-            if (!life.alive) return;
-            cleanup.disabled = false;
-            cleanup.textContent = "Löschen";
-            // Bei wiederholtem Fehler den alten Kasten ersetzen statt zu stapeln
-            slots.files.querySelector(":scope > .error-box")?.remove();
-            slots.files.prepend(errorView(error));
-          }
-        },
-      },
-      "Löschen",
-    );
-    // Fehlende Dateien stehen schon in der Integrität ("Datei fehlt im Bucket")
-    if (!unused.length) return h("p", { class: "muted", title: unusedHint }, "Keine");
-    return h(
-      "div",
-      { class: "db-files" },
-      h("div", { class: "db-subhead" }, h("span", { class: "muted", title: unusedHint }, plural(unused.length, "Datei", "Dateien")), cleanup),
-      table(
-        ["Bucket", "Datei"],
-        unused.map((file) => h("tr", {}, cell(file.bucket), cell(file.name, { mono: true, className: "db-path" }))),
-      ),
-    );
-  }
-
-  function drawBackfillResult(progress) {
-    const added = progress.done - progress.failed;
-    return h(
-      "p",
-      { class: "muted", role: "status" },
-      progress.total === 0
-        ? "Alle vorhanden."
-        : `${added} nachgetragen${progress.failed ? `, ${progress.failed} fehlgeschlagen` : ""}.`,
-    );
-  }
-
-  function drawStorage(data) {
-    const buckets = data?.buckets ?? [];
-    const largest = data?.largest ?? [];
-    const bucketNames = { audio: "Audio", sheet_music: "Noten" };
-    return [
-      buckets.length
-        ? tileRow(
-            buckets.map((bucket) => tile(bucketNames[bucket.bucket] ?? bucket.bucket, h("span", {}, formatBytes(bucket.total_bytes), h("small", { class: "muted" }, plural(bucket.file_count, "Datei", "Dateien"))))),
-          )
-        : emptyView("Keine Dateien", null),
-      largest.length
-        ? h(
-            "details",
-            { class: "db-largest" },
-            h("summary", {}, `${largest.length} größte Dateien`),
-            table(
-              ["Datei", "Song", { label: "Größe", numeric: true }],
-              largest.map((file) =>
-                h(
-                  "tr",
-                  {},
-                  cell(h("span", { title: `${file.bucket}/${file.name}` }, file.name), { mono: true, className: "db-path" }),
-                  cell(file.song_name ? `${file.song_name}${file.table_name ? ` · ${tableNames[file.table_name] ?? file.table_name}` : ""}` : h("span", { class: "muted" }, "ohne Zeile")),
-                  cell(formatBytes(file.bytes), { numeric: true }),
-                ),
-              ),
-            ),
-          )
-        : null,
-    ];
-  }
-
-  function drawReleases(data) {
-    const pending = [...(data?.pending ?? [])].sort((a, b) => String(a.release_at).localeCompare(String(b.release_at)));
-    if (!pending.length) return h("p", { class: "muted" }, "Nichts wartet.");
-    // Neue Songs mit Chip am Namen, Kategorie und Umfang als zweite Zeile: so passt die Tabelle in eine halbe Zeile
-    const contents = (row) =>
-      [
-        [row.playbacks, "Playback", "Playbacks"],
-        [row.sheet_music, "Noten", "Noten"],
-        [row.count_ins, "Einzähler", "Einzähler"],
-      ]
-        .filter(([count]) => count)
-        .map(([count, one, many]) => plural(count, one, many))
-        .join(" · ");
-    return table(
-      ["Song", "Freigabe"],
-      pending.map((row) => {
-        const overdue = parseDate(row.release_at) && parseDate(row.release_at) < new Date();
-        const details = [row.category_name, contents(row)].filter(Boolean).join(" · ");
-        return h(
-          "tr",
-          {},
-          cell(
-            h(
-              "span",
-              {},
-              h("span", { class: "db-nowrap" }, row.song_name ?? `Song ${row.song_id}`, row.is_new_song ? h("span", { class: "chip db-new" }, "Neu") : null),
-              details ? h("small", { class: "muted db-category" }, details) : null,
-            ),
-          ),
-          cell(h("span", { class: "db-nowrap" }, timeElement(row.release_at), overdue ? h("span", { class: "db-overdue" }, statusChip("warn", "fällig")) : null)),
-        );
-      }),
-    );
-  }
-
-  function drawCron(data, fromBalance = false) {
-    const runs = data?.runs ?? [];
-    cronRuns = runs;
-    if (!fromBalance) requestAnimationFrame(() => balanceCron());
-    if (!runs.length) return h("p", { class: "muted" }, "Noch keine Läufe.");
-    const severalJobs = new Set(runs.map((run) => run.job_name)).size > 1;
-    const cronState = (status) =>
-      ({
-        succeeded: ["ok", "OK"],
-        failed: ["error", "Fehlgeschlagen"],
-        running: ["warn", "Läuft"],
-        starting: ["warn", "Startet"],
-        sending: ["warn", "Läuft"],
-        connecting: ["warn", "Verbindet"],
-      })[status] ?? ["muted", status ?? "Unbekannt"];
-    const latest = runs[0];
-    const latestStart = parseDate(latest?.started_at);
-    const stale = latestStart && Date.now() - latestStart.getTime() > 2 * 3600 * 1000;
-    const failures = runs.filter((run) => run.status === "failed").length;
-    return [
-      h(
-        "p",
-        { class: "db-summary" },
-        stale ? statusChip("warn", "Kein Lauf seit über 2 Std.") : statusChip("ok", "Aktiv"),
-        failures ? statusChip("error", `${plural(failures, "Fehlschlag", "Fehlschläge")} / ${runs.length}`) : null,
-      ),
-      cronTable(runs.slice(0, cronVisible)),
-      runs.length > cronVisible
-        ? h("details", { class: "viz-table-toggle" }, h("summary", {}, `Ältere (${runs.length - cronVisible})`), cronTable(runs.slice(cronVisible)))
-        : null,
-    ];
-
-    // Job nur bei mehreren Jobs, Meldung nur bei Fehlschlag als zweite Zeile unter dem Status
-    function cronTable(rows) {
-      return table(
-        [...(severalJobs ? ["Job"] : []), "Status", "Start", { label: "Dauer", numeric: true }],
-        rows.map((run) => {
-          const [kind, label] = cronState(run.status);
-          const message = run.status === "failed" && run.message ? h("small", { class: "db-detail db-cron-message mono" }, run.message) : null;
-          return h(
-            "tr",
-            {},
-            severalJobs ? cell(run.job_name ?? "–", { mono: true }) : null,
-            cell([statusChip(kind, label), message]),
-            cell(h("span", { class: "db-nowrap" }, timeElement(run.started_at))),
-            cell(durationText(run.started_at, run.finished_at), { numeric: true }),
-          );
-        }),
-        "db-cron-table",
-      );
-    }
-  }
-
-  backfill.draw();
-  fileJob.draw();
+  sha256Backfill.draw();
+  fileCheckJob.draw();
   drawChecks();
   loadAll();
   return () => life.dispose();
 }
 
-// ---------------------------------------------------------------------------
+function createBackgroundJob({
+  life,
+  slot,
+  url,
+  buttonLabel,
+  progressLabel,
+  drawResult,
+  shouldShowLastResult = false,
+  onFinished = null,
+  buildRequestBody = null,
+  onProgress = null,
+}) {
+  const idleProgress = { running: false, total: 0, done: 0, failed: 0 };
+  const jobState = { progress: null, pollTimer: null, isStarting: false, failureCount: 0, pollError: null };
+  life.addCleanup(() => clearTimeout(jobState.pollTimer));
+
+  function draw() {
+    const progress = jobState.progress;
+    const isRunning = Boolean(progress?.running) || jobState.isStarting;
+    let statusContent = null;
+    if (progress?.error) {
+      statusContent = createErrorView(progress.error);
+    } else if (jobState.pollError) {
+      // Stand nicht mehr abrufbar: Fehler mit Ausweg statt eines ewig gesperrten Knopfs
+      statusContent = createElement(
+        "p",
+        { class: "muted", role: "status" },
+        `${describeViewError(jobState.pollError)} `,
+        createElement("button", { class: "button small", type: "button", onclick: retryPolling }, "Erneut versuchen"),
+      );
+    } else if (isRunning) {
+      const percent = progress?.total ? Math.round((progress.done / progress.total) * 100) : 0;
+      statusContent = [
+        createElement(
+          "div",
+          { class: "progress", role: "progressbar", "aria-label": progressLabel, "aria-valuemin": "0", "aria-valuemax": "100", "aria-valuenow": String(percent) },
+          createElement("span", { style: `width: ${percent}%` }),
+        ),
+        createElement("p", { class: "muted", role: "status" }, progress?.total ? `${progress.done} / ${progress.total}` : "Sucht …"),
+      ];
+    } else if (progress?.isFinished || (shouldShowLastResult && progress?.finished_at)) {
+      statusContent = drawResult(progress);
+    }
+    const wasFocused = slot.contains(document.activeElement);
+    fill(
+      slot,
+      statusContent,
+      jobState.pollError
+        ? null
+        : createElement(
+            "button",
+            { class: "button small", type: "button", disabled: isRunning, onclick: () => start() },
+            isRunning ? "Läuft …" : buttonLabel,
+          ),
+    );
+    if (wasFocused) slot.querySelector("button:not(:disabled)")?.focus();
+  }
+
+  function retryPolling() {
+    jobState.failureCount = 0;
+    jobState.pollError = null;
+    draw();
+    poll();
+  }
+
+  async function poll() {
+    if (!life.isAlive) return;
+    try {
+      const progress = await load(url, life);
+      if (!life.isAlive) return;
+      jobState.failureCount = 0;
+      jobState.pollError = null;
+      applyProgress(progress ?? idleProgress);
+    } catch (error) {
+      if (!life.isAlive) return;
+      clearTimeout(jobState.pollTimer);
+      if (isSessionExpired(error)) return;
+      if (!jobState.progress) {
+        jobState.progress = { running: false, error };
+        draw();
+        reportError(error);
+        return;
+      }
+      if (!jobState.progress.running) return;
+      // Ein einzelner Netzfehler während eines Durchgangs: später erneut fragen
+      jobState.failureCount += 1;
+      if (jobState.failureCount >= maximumBackgroundJobFailures) {
+        jobState.pollError = error;
+        draw();
+        reportError(error);
+        return;
+      }
+      jobState.pollTimer = setTimeout(poll, backgroundJobRetryMilliseconds);
+    }
+  }
+
+  /** Meldet [error] an onProgress als Stand, der nicht mehr läuft */
+  function reportError(error) {
+    onProgress?.({ ...jobState.progress, running: false, error });
+  }
+
+  function applyProgress(progress) {
+    const wasRunning = jobState.progress?.running ?? false;
+    jobState.progress = { ...progress, isFinished: !progress.running && (wasRunning || jobState.progress?.isFinished) };
+    draw();
+    onProgress?.(jobState.progress);
+    if (wasRunning && !progress.running && !jobState.isStarting) onFinished?.(progress);
+    clearTimeout(jobState.pollTimer);
+    if (progress.running) jobState.pollTimer = setTimeout(poll, backgroundJobPollMilliseconds);
+  }
+
+  async function start(requestBody = buildRequestBody?.()) {
+    if (jobState.isStarting || (jobState.progress?.running && !jobState.pollError)) return;
+    jobState.isStarting = true;
+    jobState.failureCount = 0;
+    jobState.pollError = null;
+    clearTimeout(jobState.pollTimer);
+    jobState.progress = {
+      ...idleProgress,
+      results: jobState.progress?.results,
+      last_run_results: jobState.progress?.last_run_results,
+      checks: requestBody?.checks,
+      running: true,
+      isFinished: false,
+    };
+    draw();
+    onProgress?.(jobState.progress);
+    try {
+      const progress = await load(url, life, requestBody === undefined ? { method: "POST" } : { method: "POST", body: requestBody });
+      if (!life.isAlive) return;
+      jobState.isStarting = false;
+      applyProgress(progress ?? idleProgress);
+    } catch (error) {
+      if (!life.isAlive) return;
+      jobState.isStarting = false;
+      jobState.progress = { running: false, error };
+      draw();
+      onProgress?.(jobState.progress);
+    }
+  }
+
+  return { draw, poll, start };
+}
+
+// Höhe eines Panels ohne Streckung: Oberkante bis Ende des letzten Inhalts plus Innenabstand unten
+function measureNaturalPanelHeight(element) {
+  const lastChild = element.lastElementChild;
+  if (!lastChild) return element.getBoundingClientRect().height;
+  const style = getComputedStyle(element);
+  return lastChild.getBoundingClientRect().bottom - element.getBoundingClientRect().top + parseFloat(style.paddingBottom) + parseFloat(style.borderBottomWidth);
+}
+
+function createFindingStateChip(findingState) {
+  if (!findingState) return createElement("span", { class: "muted" }, "–");
+  const releaseDate = parseDate(findingState.release_at);
+  const [kind, describeState] = findingStates[findingState.kind] ?? ["muted", () => findingState.kind];
+  return createElement("span", { class: `chip ${kind}`, title: releaseDate ? formatDate(releaseDate) : null }, describeState(releaseDate ? shortDateFormat.format(releaseDate) : ""));
+}
+
 // Nachrichten
-// ---------------------------------------------------------------------------
 
 export function renderMessages(container, { signal } = {}) {
-  const life = lifecycle(signal);
-  const slot = h("div", {});
+  const life = createLifecycle(signal);
+  const slot = createElement("div", {});
   let notifications = [];
-  let query = "";
-  const list = h("div", { class: "msg-list" });
-  const search = h("input", {
+  let searchQuery = "";
+  const notificationList = createElement("div", { class: "msg-list" });
+  const searchInput = createElement("input", {
     class: "input msg-search",
     type: "search",
     placeholder: "Suchen",
     "aria-label": "Nachrichten durchsuchen",
     oninput: (event) => {
-      query = event.target.value.trim().toLowerCase();
-      drawList();
+      searchQuery = event.target.value.trim().toLowerCase();
+      drawNotifications();
     },
   });
-  const reload = () => loadInto(slot, life, "/api/notifications", (data) => {
-    notifications = data?.notifications ?? [];
-    drawList();
-    return list;
-  });
+  const loadNotifications = () =>
+    loadInto(slot, life, "/api/notifications", (feed) => {
+      notifications = feed?.notifications ?? [];
+      drawNotifications();
+      return notificationList;
+    });
 
   fill(
     container,
-    h(
+    createElement(
       "div",
       { class: "page msg-page" },
-      pageTitle("Nachrichten"),
-      search,
+      createPageTitle("Nachrichten"),
+      searchInput,
       slot,
     ),
   );
 
-  function drawList() {
-    const visible = query
-      ? notifications.filter((item) => `${item.title ?? ""} ${item.message ?? ""}`.toLowerCase().includes(query))
+  function drawNotifications() {
+    const visibleNotifications = searchQuery
+      ? notifications.filter((notification) => `${notification.title ?? ""} ${notification.message ?? ""}`.toLowerCase().includes(searchQuery))
       : notifications;
     if (!notifications.length) {
-      fill(list, emptyView("Noch keine Nachrichten", null));
+      fill(notificationList, createEmptyView("Noch keine Nachrichten", null));
       return;
     }
-    if (!visible.length) {
-      fill(list, emptyView("Nichts gefunden", null));
+    if (!visibleNotifications.length) {
+      fill(notificationList, createEmptyView("Nichts gefunden", null));
       return;
     }
-    const sorted = [...visible].sort((a, b) => String(b.sent_at).localeCompare(String(a.sent_at)));
+    const sortedNotifications = [...visibleNotifications].sort((left, right) => String(right.sent_at).localeCompare(String(left.sent_at)));
     fill(
-      list,
-      groupByDay(sorted, (item) => item.sent_at).map((group) =>
-        h(
+      notificationList,
+      groupByDay(sortedNotifications, (notification) => notification.sent_at).map((group) =>
+        createElement(
           "section",
           { class: "msg-day" },
-          h("h2", { class: "msg-day-title" }, group.title),
-          h(
+          createElement("h2", { class: "msg-day-title" }, group.title),
+          createElement(
             "ol",
             { class: "panel msg-items" },
-            group.items.map((item) => {
-              const date = parseDate(item.sent_at);
+            group.entries.map((notification) => {
+              const sentAt = parseDate(notification.sent_at);
               // Eine Zeile pro Nachricht: Uhrzeit, Titel, Text (Zeilen mit · verbunden), Zustellung
-              return h(
+              return createElement(
                 "li",
                 { class: "msg-item" },
-                h("time", { class: "muted mono msg-time", datetime: date?.toISOString() ?? "", title: formatDate(item.sent_at) }, date ? timeFormat.format(date) : "–"),
-                h("h3", { class: "msg-title" }, item.title ?? "Ohne Titel"),
-                h("p", { class: "msg-text" }, (item.message ?? "").split("\n").map((line) => line.trim()).filter(Boolean).join(" · ")),
-                h("span", { class: "msg-delivery" }, deliveryChip(item.status_code)),
+                createElement("time", { class: "muted mono msg-time", datetime: sentAt?.toISOString() ?? "", title: formatDate(notification.sent_at) }, sentAt ? timeFormat.format(sentAt) : "–"),
+                createElement("h3", { class: "msg-title" }, notification.title ?? "Ohne Titel"),
+                createElement("p", { class: "msg-text" }, (notification.message ?? "").split("\n").map((line) => line.trim()).filter(Boolean).join(" · ")),
+                createElement("span", { class: "msg-delivery" }, createDeliveryChip(notification.status_code)),
               );
             }),
           ),
@@ -2277,142 +2314,286 @@ export function renderMessages(container, { signal } = {}) {
     );
   }
 
-  reload();
+  loadNotifications();
   return () => life.dispose();
 }
 
-function deliveryChip(statusCode) {
+function createDeliveryChip(statusCode) {
   if (statusCode == null) return null;
-  if (statusCode >= 200 && statusCode < 300) return statusChip("ok", "Zugestellt");
-  return statusChip("error", `Fehler ${statusCode}`);
+  if (statusCode >= 200 && statusCode < 300) return createStatusChip("ok", "Zugestellt");
+  return createStatusChip("error", `Fehler ${statusCode}`);
 }
 
-// ---------------------------------------------------------------------------
 // Server
-// ---------------------------------------------------------------------------
+
+export function renderServer(container, { signal } = {}) {
+  const life = createLifecycle(signal);
+  const slot = createElement("div", {});
+  let refreshTimer = null;
+  let isLoading = false;
+
+  const refresh = async () => {
+    if (isLoading || !life.isAlive) return;
+    isLoading = true;
+    clearTimeout(refreshTimer);
+    await loadInto(slot, life, "/api/latency", drawLatency);
+    isLoading = false;
+    scheduleRefresh();
+  };
+
+  function drawLatency(latencyData) {
+    chartLife?.dispose();
+    chartLife = createLifecycle();
+    const intervalSeconds = latencyData?.interval_seconds ?? 60;
+    return [createLatencySection("Supabase", latencyData?.samples ?? [], intervalSeconds), createLatencySection("Speicher", latencyData?.storage_samples ?? [], intervalSeconds)];
+  }
+
+  function createLatencySection(targetName, samples, intervalSeconds) {
+    const heading = createElement("h2", { class: "srv-heading" }, targetName);
+    if (!samples.length) {
+      return createElement("section", { class: "srv-section" }, heading, createEmptyView("Noch keine Messungen", null));
+    }
+    const okLatencies = samples.filter((sample) => sample.ok && sample.ms != null).map((sample) => sample.ms).sort((left, right) => left - right);
+    const failedSamples = samples.filter((sample) => !sample.ok);
+    const latestSample = [...samples].sort((left, right) => String(right.at).localeCompare(String(left.at)))[0];
+    const median = findPercentile(okLatencies, 0.5);
+    const percentile95 = findPercentile(okLatencies, 0.95);
+    const failureRate = failedSamples.length / samples.length;
+    /** Formatiert eine Antwortzeit in ms, ohne Wert als Strich */
+    const formatLatency = (latency) => (latency == null ? "–" : `${numberFormat.format(Math.round(latency))} ms`);
+
+    const tiles = createTileRow([
+      createTile("Aktuell", latestSample?.ok ? formatLatency(latestSample.ms) : createElement("span", {}, createStatusChip("error", "Ausfall"))),
+      createTile("Median", formatLatency(median)),
+      createTile("P95", formatLatency(percentile95)),
+      createTile("Fehlmessungen", createElement("span", {}, numberFormat.format(failedSamples.length), createElement("small", { class: "muted" }, percentFormat.format(failureRate)))),
+    ]);
+    const outages = groupOutageRanges(failedSamples, intervalSeconds);
+    const latencyChart = createLatencyChart(samples, intervalSeconds, chartLife, targetName);
+
+    // Stundenweise Zusammenfassung als Tabellenansicht des Diagramms
+    const hourEntries = new Map();
+    for (const sample of samples) {
+      const sampleDate = parseDate(sample.at);
+      if (!sampleDate) continue;
+      const hour = new Date(sampleDate);
+      hour.setMinutes(0, 0, 0);
+      const hourKey = hour.getTime();
+      const hourEntry = hourEntries.get(hourKey) ?? { hour, latencies: [], failureCount: 0 };
+      if (sample.ok && sample.ms != null) hourEntry.latencies.push(sample.ms);
+      else hourEntry.failureCount += 1;
+      hourEntries.set(hourKey, hourEntry);
+    }
+    const hourRows = [...hourEntries.values()]
+      .sort((left, right) => right.hour - left.hour)
+      .map((hourEntry) => {
+        const sortedLatencies = hourEntry.latencies.sort((left, right) => left - right);
+        return createElement(
+          "tr",
+          {},
+          createCell(`${timeFormat.format(hourEntry.hour)} Uhr`, { isMonospace: true }),
+          createCell(formatLatency(findPercentile(sortedLatencies, 0.5)), { isNumeric: true }),
+          createCell(formatLatency(sortedLatencies.at(-1) ?? null), { isNumeric: true }),
+          createCell(hourEntry.failureCount ? createElement("span", { class: "srv-failures" }, numberFormat.format(hourEntry.failureCount)) : "0", { isNumeric: true }),
+        );
+      });
+
+    const sectionGrid = createElement(
+      "div",
+      { class: "grid" },
+      createElement("div", { class: "view-wide" }, tiles),
+      createPanel(
+        { title: "Antwortzeit (24 h)", isWide: true, headingLevel: 3 },
+        latencyChart.elements,
+        createElement(
+          "details",
+          { class: "viz-table-toggle" },
+          createElement("summary", {}, "Pro Stunde"),
+          createTable(["Stunde", { label: "Median", isNumeric: true }, { label: "Max", isNumeric: true }, { label: "Fehlmessungen", isNumeric: true }], hourRows),
+        ),
+      ),
+      outages.length
+        ? createPanel(
+            { title: "Ausfälle", isWide: true, headingLevel: 3 },
+            createElement(
+              "ol",
+              { class: "srv-outages" },
+              outages.slice(0, 50).map((outageRange) =>
+                createElement(
+                  "li",
+                  {},
+                  createElement(
+                    "time",
+                    { datetime: outageRange.start.toISOString(), title: formatDate(outageRange.start.toISOString()) },
+                    `${shortDayFormat.format(outageRange.start)} ${timeFormat.format(outageRange.start)}${outageRange.count > 1 ? `–${timeFormat.format(outageRange.end)}` : ""}`,
+                  ),
+                  createElement("span", { class: "muted" }, `${outageRange.minutes} Min.`),
+                ),
+              ),
+            ),
+          )
+        : null,
+    );
+    return createElement("section", { class: "srv-section" }, heading, sectionGrid);
+  }
+
+  const scheduleRefresh = () => {
+    clearTimeout(refreshTimer);
+    if (!life.isAlive || document.visibilityState !== "visible") return;
+    refreshTimer = setTimeout(refresh, latencyRefreshMilliseconds);
+  };
+  /** Lädt neu, sobald der Tab sichtbar wird, und hält den Timer an, solange er verborgen ist */
+  const onVisibilityChange = () => {
+    if (document.visibilityState === "visible") refresh();
+    else clearTimeout(refreshTimer);
+  };
+  document.addEventListener("visibilitychange", onVisibilityChange);
+  life.addCleanup(() => {
+    clearTimeout(refreshTimer);
+    document.removeEventListener("visibilitychange", onVisibilityChange);
+  });
+
+  fill(
+    container,
+    createElement(
+      "div",
+      { class: "page srv-page" },
+      createPageTitle("Server"),
+      slot,
+    ),
+  );
+
+  let chartLife = null;
+  life.addCleanup(() => chartLife?.dispose());
+
+  refresh();
+  return () => life.dispose();
+}
+
+function findPercentile(sortedValues, fraction) {
+  if (!sortedValues.length) return null;
+  const index = Math.min(sortedValues.length - 1, Math.max(0, Math.ceil(fraction * sortedValues.length) - 1));
+  return sortedValues[index];
+}
 
 // Aufeinanderfolgende Fehlmessungen als ein Ausfall, neueste zuerst
-function outageRanges(failures, intervalSeconds) {
-  const dates = failures
+function groupOutageRanges(failedSamples, intervalSeconds) {
+  const failureDates = failedSamples
     .map((sample) => parseDate(sample.at))
     .filter(Boolean)
-    .sort((a, b) => a - b);
-  const gap = intervalSeconds * 1000 * 1.5;
+    .sort((left, right) => left - right);
+  const maximumGapMilliseconds = intervalSeconds * 1000 * 1.5;
   const ranges = [];
-  for (const date of dates) {
-    const last = ranges.at(-1);
-    if (last && date - last.end <= gap) {
-      last.end = date;
-      last.count += 1;
+  for (const failureDate of failureDates) {
+    const lastRange = ranges.at(-1);
+    if (lastRange && failureDate - lastRange.end <= maximumGapMilliseconds) {
+      lastRange.end = failureDate;
+      lastRange.count += 1;
     } else {
-      ranges.push({ start: date, end: date, count: 1 });
+      ranges.push({ start: failureDate, end: failureDate, count: 1 });
     }
   }
   for (const range of ranges) range.minutes = Math.max(1, Math.round((range.count * intervalSeconds) / 60));
   return ranges.reverse();
 }
 
-function percentile(sortedValues, fraction) {
-  if (!sortedValues.length) return null;
-  const index = Math.min(sortedValues.length - 1, Math.max(0, Math.ceil(fraction * sortedValues.length) - 1));
-  return sortedValues[index];
-}
-
-function latencyChart(samples, intervalSeconds, life, name) {
-  const frame = h("div", { class: "viz-frame" });
-  const chartSlot = h("div", {});
+function createLatencyChart(samples, intervalSeconds, life, targetName) {
+  const frame = createElement("div", { class: "viz-frame" });
+  const chartSlot = createElement("div", {});
   frame.append(chartSlot);
-  const tooltip = tooltipLayer(frame);
-  const points = samples
+  const tooltip = createTooltipLayer(frame);
+  const datedSamples = samples
     .map((sample) => ({ ...sample, date: parseDate(sample.at) }))
     .filter((sample) => sample.date)
-    .sort((a, b) => a.date - b.date);
-  const end = points.length ? Math.max(Date.now(), points.at(-1).date.getTime()) : Date.now();
-  const start = end - 24 * 3600 * 1000;
-  const gapMs = intervalSeconds * 1000 * 2.5;
+    .sort((left, right) => left.date - right.date);
+  const endTime = datedSamples.length ? Math.max(Date.now(), datedSamples.at(-1).date.getTime()) : Date.now();
+  const startTime = endTime - 24 * 3600 * 1000;
+  const maximumGapMilliseconds = intervalSeconds * 1000 * 2.5;
 
-  const chart = responsiveChart(frame, life, (width) => {
+  const responsiveChart = createResponsiveChart(frame, life, (width) => {
     const height = 240;
     const margin = { top: 14, right: 12, bottom: 28, left: 48 };
     const plotWidth = Math.max(10, width - margin.left - margin.right);
     const plotHeight = height - margin.top - margin.bottom;
-    const okValues = points.filter((point) => point.ok && point.ms != null).map((point) => point.ms);
-    const ticks = niceTicks(Math.max(50, ...okValues), 4);
+    const okLatencies = datedSamples.filter((sample) => sample.ok && sample.ms != null).map((sample) => sample.ms);
+    const ticks = computeNiceTicks(Math.max(50, ...okLatencies), 4);
     const maximum = ticks.at(-1);
-    const x = (time) => margin.left + ((time - start) / (end - start)) * plotWidth;
-    const y = (ms) => margin.top + plotHeight - (Math.min(ms, maximum) / maximum) * plotHeight;
+    /** Rechnet einen Zeitpunkt in die x-Koordinate um */
+    const computeX = (time) => margin.left + ((time - startTime) / (endTime - startTime)) * plotWidth;
+    /** Rechnet eine Antwortzeit in die y-Koordinate um, oben auf die Skala begrenzt */
+    const computeY = (latency) => margin.top + plotHeight - (Math.min(latency, maximum) / maximum) * plotHeight;
 
     const grid = ticks.map((tick) =>
-      svg(
+      createSvgElement(
         "g",
         {},
-        svg("line", { class: tick === 0 ? "viz-baseline" : "viz-grid", x1: margin.left, x2: width - margin.right, y1: y(tick), y2: y(tick) }),
-        svg("text", { class: "viz-axis-label", x: margin.left - 6, y: y(tick), "text-anchor": "end", "dominant-baseline": "middle" }, `${numberFormat.format(tick)} ms`),
+        createSvgElement("line", { class: tick === 0 ? "viz-baseline" : "viz-grid", x1: margin.left, x2: width - margin.right, y1: computeY(tick), y2: computeY(tick) }),
+        createSvgElement("text", { class: "viz-axis-label", x: margin.left - 6, y: computeY(tick), "text-anchor": "end", "dominant-baseline": "middle" }, `${numberFormat.format(tick)} ms`),
       ),
     );
 
     const hourLabels = [];
-    const firstHour = new Date(start);
+    const firstHour = new Date(startTime);
     firstHour.setMinutes(0, 0, 0);
     const labelStep = plotWidth < 480 ? 6 : 3;
-    for (let time = firstHour.getTime() + 3600 * 1000; time <= end; time += 3600 * 1000) {
+    for (let time = firstHour.getTime() + 3600 * 1000; time <= endTime; time += 3600 * 1000) {
       const date = new Date(time);
       if (date.getHours() % labelStep !== 0) continue;
-      hourLabels.push(svg("text", { class: "viz-axis-label", x: x(time), y: height - 8, "text-anchor": "middle" }, `${String(date.getHours()).padStart(2, "0")}:00`));
+      hourLabels.push(createSvgElement("text", { class: "viz-axis-label", x: computeX(time), y: height - 8, "text-anchor": "middle" }, `${String(date.getHours()).padStart(2, "0")}:00`));
     }
 
     // Linie und Fläche brechen bei Ausfällen und Messlücken ab
     const segments = [];
-    let current = [];
-    let previous = null;
-    for (const point of points) {
-      const broken = !point.ok || point.ms == null || (previous && point.date - previous.date > gapMs);
-      if (broken && current.length) {
-        segments.push(current);
-        current = [];
+    let currentSegment = [];
+    let previousSample = null;
+    for (const sample of datedSamples) {
+      const isBroken = !sample.ok || sample.ms == null || (previousSample && sample.date - previousSample.date > maximumGapMilliseconds);
+      if (isBroken && currentSegment.length) {
+        segments.push(currentSegment);
+        currentSegment = [];
       }
-      if (point.ok && point.ms != null) current.push(point);
-      previous = point;
+      if (sample.ok && sample.ms != null) currentSegment.push(sample);
+      previousSample = sample;
     }
-    if (current.length) segments.push(current);
+    if (currentSegment.length) segments.push(currentSegment);
     const linePaths = segments.map((segment) =>
       segment.length === 1
-        ? svg("circle", { class: "viz-line-dot", cx: x(segment[0].date.getTime()), cy: y(segment[0].ms), r: 2 })
-        : svg("path", { class: "viz-line", d: segment.map((point, index) => `${index ? "L" : "M"}${x(point.date.getTime()).toFixed(1)},${y(point.ms).toFixed(1)}`).join(" ") }),
+        ? createSvgElement("circle", { class: "viz-line-dot", cx: computeX(segment[0].date.getTime()), cy: computeY(segment[0].ms), r: 2 })
+        : createSvgElement("path", { class: "viz-line", d: segment.map((sample, index) => `${index ? "L" : "M"}${computeX(sample.date.getTime()).toFixed(1)},${computeY(sample.ms).toFixed(1)}`).join(" ") }),
     );
     const areaPaths = segments
       .filter((segment) => segment.length > 1)
       .map((segment) => {
-        const first = x(segment[0].date.getTime()).toFixed(1);
-        const last = x(segment.at(-1).date.getTime()).toFixed(1);
-        const line = segment.map((point) => `L${x(point.date.getTime()).toFixed(1)},${y(point.ms).toFixed(1)}`).join(" ");
-        return svg("path", { class: "viz-area", d: `M${first},${margin.top + plotHeight} ${line} L${last},${margin.top + plotHeight} Z` });
+        const firstX = computeX(segment[0].date.getTime()).toFixed(1);
+        const lastX = computeX(segment.at(-1).date.getTime()).toFixed(1);
+        const linePath = segment.map((sample) => `L${computeX(sample.date.getTime()).toFixed(1)},${computeY(sample.ms).toFixed(1)}`).join(" ");
+        return createSvgElement("path", { class: "viz-area", d: `M${firstX},${margin.top + plotHeight} ${linePath} L${lastX},${margin.top + plotHeight} Z` });
       });
 
     // Zusammenhängende Ausfälle als ein roter Bereich, unten ein kräftiger Streifen
     const outages = [];
-    for (const point of points) {
-      if (point.ok) continue;
-      const last = outages.at(-1);
-      const time = point.date.getTime();
-      if (last && time - last.end <= gapMs) last.end = time;
+    for (const sample of datedSamples) {
+      if (sample.ok) continue;
+      const lastOutage = outages.at(-1);
+      const time = sample.date.getTime();
+      if (lastOutage && time - lastOutage.end <= maximumGapMilliseconds) lastOutage.end = time;
       else outages.push({ start: time, end: time });
     }
     const outageMarks = outages.map((outage) => {
-      const left = x(outage.start - (intervalSeconds * 1000) / 2);
-      const right = x(outage.end + (intervalSeconds * 1000) / 2);
-      const widthPx = Math.max(3, right - left);
-      return svg(
+      const left = computeX(outage.start - (intervalSeconds * 1000) / 2);
+      const right = computeX(outage.end + (intervalSeconds * 1000) / 2);
+      const outageWidth = Math.max(3, right - left);
+      return createSvgElement(
         "g",
         {},
-        svg("rect", { class: "viz-outage", x: left, y: margin.top, width: widthPx, height: plotHeight }),
-        svg("rect", { class: "viz-outage-strip", x: left, y: margin.top + plotHeight - 4, width: widthPx, height: 4 }),
+        createSvgElement("rect", { class: "viz-outage", x: left, y: margin.top, width: outageWidth, height: plotHeight }),
+        createSvgElement("rect", { class: "viz-outage-strip", x: left, y: margin.top + plotHeight - 4, width: outageWidth, height: 4 }),
       );
     });
 
-    const crosshair = svg("line", { class: "viz-crosshair", x1: 0, x2: 0, y1: margin.top, y2: margin.top + plotHeight, visibility: "hidden" });
-    const marker = svg("circle", { class: "viz-marker", r: 4, cx: 0, cy: 0, visibility: "hidden" });
-    const overlay = svg("rect", {
+    const crosshair = createSvgElement("line", { class: "viz-crosshair", x1: 0, x2: 0, y1: margin.top, y2: margin.top + plotHeight, visibility: "hidden" });
+    const marker = createSvgElement("circle", { class: "viz-marker", r: 4, cx: 0, cy: 0, visibility: "hidden" });
+    const overlay = createSvgElement("rect", {
       class: "viz-overlay",
       x: margin.left,
       y: margin.top,
@@ -2420,47 +2601,47 @@ function latencyChart(samples, intervalSeconds, life, name) {
       height: plotHeight,
       tabindex: "0",
       role: "img",
-      "aria-label": `Antwortzeit von ${name} der letzten 24 Stunden, ${points.length} Messungen, ${outages.length} Ausfälle. Pfeiltasten wählen eine Messung.`,
+      "aria-label": `Antwortzeit von ${targetName} der letzten 24 Stunden, ${datedSamples.length} Messungen, ${outages.length} Ausfälle. Pfeiltasten wählen eine Messung.`,
     });
     fill(
       chartSlot,
-      svg("svg", { class: "viz-svg", width, height, viewBox: `0 0 ${width} ${height}` }, grid, outageMarks, areaPaths, linePaths, hourLabels, crosshair, marker, overlay),
+      createSvgElement("svg", { class: "viz-svg", width, height, viewBox: `0 0 ${width} ${height}` }, grid, outageMarks, areaPaths, linePaths, hourLabels, crosshair, marker, overlay),
     );
 
-    if (!points.length) return;
-    const times = points.map((point) => point.date.getTime());
-    const nearest = (offsetX) => {
-      const time = start + ((offsetX - margin.left) / plotWidth) * (end - start);
+    if (!datedSamples.length) return;
+    const sampleTimes = datedSamples.map((sample) => sample.date.getTime());
+    const findNearestIndex = (offsetX) => {
+      const time = startTime + ((offsetX - margin.left) / plotWidth) * (endTime - startTime);
       let low = 0;
-      let high = times.length - 1;
+      let high = sampleTimes.length - 1;
       while (low < high) {
         const middle = (low + high) >> 1;
-        if (times[middle] < time) low = middle + 1;
+        if (sampleTimes[middle] < time) low = middle + 1;
         else high = middle;
       }
-      return low > 0 && Math.abs(times[low - 1] - time) < Math.abs(times[low] - time) ? low - 1 : low;
+      return low > 0 && Math.abs(sampleTimes[low - 1] - time) < Math.abs(sampleTimes[low] - time) ? low - 1 : low;
     };
-    indexedPointer(
+    attachIndexedPointer(
       overlay,
-      points.length,
-      (offsetX) => nearest(offsetX + margin.left),
+      datedSamples.length,
+      (offsetX) => findNearestIndex(offsetX + margin.left),
       (index) => {
-        const point = points[index];
-        const px = x(point.date.getTime());
-        crosshair.setAttribute("x1", String(px));
-        crosshair.setAttribute("x2", String(px));
+        const sample = datedSamples[index];
+        const sampleX = computeX(sample.date.getTime());
+        crosshair.setAttribute("x1", String(sampleX));
+        crosshair.setAttribute("x2", String(sampleX));
         crosshair.setAttribute("visibility", "visible");
-        if (point.ok && point.ms != null) {
-          marker.setAttribute("cx", String(px));
-          marker.setAttribute("cy", String(y(point.ms)));
+        if (sample.ok && sample.ms != null) {
+          marker.setAttribute("cx", String(sampleX));
+          marker.setAttribute("cy", String(computeY(sample.ms)));
           marker.setAttribute("visibility", "visible");
         } else {
           marker.setAttribute("visibility", "hidden");
         }
-        tooltip.show(px, point.ok && point.ms != null ? y(point.ms) : margin.top + plotHeight / 2, [
-          point.ok && point.ms != null
-            ? { value: `${numberFormat.format(Math.round(point.ms))} ms`, label: timeFormat.format(point.date), key: "viz-key-line" }
-            : { value: "Ausfall", label: timeFormat.format(point.date), key: "viz-key-outage" },
+        tooltip.show(sampleX, sample.ok && sample.ms != null ? computeY(sample.ms) : margin.top + plotHeight / 2, [
+          sample.ok && sample.ms != null
+            ? { primaryText: `${numberFormat.format(Math.round(sample.ms))} ms`, label: timeFormat.format(sample.date), keyClass: "viz-key-line" }
+            : { primaryText: "Ausfall", label: timeFormat.format(sample.date), keyClass: "viz-key-outage" },
         ]);
       },
       () => {
@@ -2471,152 +2652,15 @@ function latencyChart(samples, intervalSeconds, life, name) {
     );
   });
 
-  const legend = h(
+  const legend = createElement(
     "ul",
     { class: "viz-legend" },
-    h("li", {}, h("span", { class: "viz-key viz-key-line", "aria-hidden": "true" }), "Antwortzeit"),
-    h("li", {}, h("span", { class: "viz-swatch viz-swatch-outage", "aria-hidden": "true" }), "Ausfall"),
+    createElement("li", {}, createElement("span", { class: "viz-key viz-key-line", "aria-hidden": "true" }), "Antwortzeit"),
+    createElement("li", {}, createElement("span", { class: "viz-swatch viz-swatch-outage", "aria-hidden": "true" }), "Ausfall"),
   );
-  return { element: [frame, legend], redraw: () => chart.force() };
-}
-
-export function renderServer(container, { signal } = {}) {
-  const life = lifecycle(signal);
-  const slot = h("div", {});
-  let timer = null;
-  let loading = false;
-
-  const refresh = async () => {
-    if (loading || !life.alive) return;
-    loading = true;
-    clearTimeout(timer);
-    await loadInto(slot, life, "/api/latency", drawLatency);
-    loading = false;
-    schedule();
+  return {
+    elements: [frame, legend],
+    /** Zeichnet das Diagramm sofort neu, auch bei gleicher Breite */
+    redraw: () => responsiveChart.forceRedraw(),
   };
-  const schedule = () => {
-    clearTimeout(timer);
-    if (!life.alive || document.visibilityState !== "visible") return;
-    timer = setTimeout(refresh, latencyRefreshMs);
-  };
-  const onVisibility = () => {
-    if (document.visibilityState === "visible") refresh();
-    else clearTimeout(timer);
-  };
-  document.addEventListener("visibilitychange", onVisibility);
-  life.onCleanup(() => {
-    clearTimeout(timer);
-    document.removeEventListener("visibilitychange", onVisibility);
-  });
-
-  fill(
-    container,
-    h(
-      "div",
-      { class: "page srv-page" },
-      pageTitle("Server"),
-      slot,
-    ),
-  );
-
-  let chartLife = null;
-  life.onCleanup(() => chartLife?.dispose());
-
-  function drawLatency(data) {
-    chartLife?.dispose();
-    chartLife = lifecycle();
-    const interval = data?.interval_seconds ?? 60;
-    return [latencySection("Supabase", data?.samples ?? [], interval), latencySection("Speicher", data?.storage_samples ?? [], interval)];
-  }
-
-  function latencySection(name, samples, interval) {
-    const heading = h("h2", { class: "srv-heading" }, name);
-    if (!samples.length) {
-      return h("section", { class: "srv-section" }, heading, emptyView("Noch keine Messungen", null));
-    }
-    const okValues = samples.filter((sample) => sample.ok && sample.ms != null).map((sample) => sample.ms).sort((a, b) => a - b);
-    const failures = samples.filter((sample) => !sample.ok);
-    const latest = [...samples].sort((a, b) => String(b.at).localeCompare(String(a.at)))[0];
-    const median = percentile(okValues, 0.5);
-    const p95 = percentile(okValues, 0.95);
-    const failureRate = failures.length / samples.length;
-    const msText = (value) => (value == null ? "–" : `${numberFormat.format(Math.round(value))} ms`);
-
-    const tiles = tileRow([
-      tile("Aktuell", latest?.ok ? msText(latest.ms) : h("span", {}, statusChip("error", "Ausfall"))),
-      tile("Median", msText(median)),
-      tile("P95", msText(p95)),
-      tile("Fehlmessungen", h("span", {}, numberFormat.format(failures.length), h("small", { class: "muted" }, percentFormat.format(failureRate)))),
-    ]);
-    const outages = outageRanges(failures, interval);
-    const chart = latencyChart(samples, interval, chartLife, name);
-
-    // Stundenweise Zusammenfassung als Tabellenansicht des Diagramms
-    const hours = new Map();
-    for (const sample of samples) {
-      const date = parseDate(sample.at);
-      if (!date) continue;
-      const hour = new Date(date);
-      hour.setMinutes(0, 0, 0);
-      const key = hour.getTime();
-      const entry = hours.get(key) ?? { hour, values: [], failures: 0 };
-      if (sample.ok && sample.ms != null) entry.values.push(sample.ms);
-      else entry.failures += 1;
-      hours.set(key, entry);
-    }
-    const hourRows = [...hours.values()]
-      .sort((a, b) => b.hour - a.hour)
-      .map((entry) => {
-        const sorted = entry.values.sort((a, b) => a - b);
-        return h(
-          "tr",
-          {},
-          cell(`${timeFormat.format(entry.hour)} Uhr`, { mono: true }),
-          cell(msText(percentile(sorted, 0.5)), { numeric: true }),
-          cell(msText(sorted.at(-1) ?? null), { numeric: true }),
-          cell(entry.failures ? h("span", { class: "srv-failures" }, numberFormat.format(entry.failures)) : "0", { numeric: true }),
-        );
-      });
-
-    const grid = h(
-      "div",
-      { class: "grid" },
-      h("div", { class: "view-wide" }, tiles),
-      panel(
-        { title: "Antwortzeit (24 h)", wide: true, headingLevel: 3 },
-        chart.element,
-        h(
-          "details",
-          { class: "viz-table-toggle" },
-          h("summary", {}, "Pro Stunde"),
-          table(["Stunde", { label: "Median", numeric: true }, { label: "Max", numeric: true }, { label: "Fehlmessungen", numeric: true }], hourRows),
-        ),
-      ),
-      outages.length
-        ? panel(
-            { title: "Ausfälle", wide: true, headingLevel: 3 },
-            h(
-              "ol",
-              { class: "srv-outages" },
-              outages.slice(0, 50).map((range) =>
-                h(
-                  "li",
-                  {},
-                  h(
-                    "time",
-                    { datetime: range.start.toISOString(), title: formatDate(range.start.toISOString()) },
-                    `${shortDayFormat.format(range.start)} ${timeFormat.format(range.start)}${range.count > 1 ? `–${timeFormat.format(range.end)}` : ""}`,
-                  ),
-                  h("span", { class: "muted" }, `${range.minutes} Min.`),
-                ),
-              ),
-            ),
-          )
-        : null,
-    );
-    return h("section", { class: "srv-section" }, heading, grid);
-  }
-
-  refresh();
-  return () => life.dispose();
 }

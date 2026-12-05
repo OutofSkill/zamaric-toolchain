@@ -6,216 +6,65 @@ nur diese Kachel einen Fehler. Die Website fragt jede Minute ab, deshalb
 verlängert der Endpunkt die Session nicht.
 """
 
+# Standardbibliothek
 import asyncio
+from datetime import datetime, timedelta, timezone
 import logging
 import statistics
 import time
-from datetime import datetime, timedelta, timezone
 
-import httpx
+# Pakete
 from fastapi import APIRouter, Depends
+import httpx
 from postgrest.types import CountMethod
 from supabase import AsyncClient, PostgrestAPIError
 
+# Eigene Dateien
+from config import settings
+from database import MAXIMUM_CRON_RUNS, call_rpc, call_rpc_paged, get_now_iso, translate_database_error
+from errors import ApiError
 import monitor
 import repo
-from config import settings
-from database import CRON_RUNS, database_error, now_iso, rpc_all, rpc_rows
-from errors import ApiError
-from sessions import Session, existing_session, fresh_client
-from storage import all_files
+from sessions import Session, get_fresh_client, require_session_without_extending
+from storage import list_all_files
 
-logger = logging.getLogger("zamaric")
+logger = logging.getLogger("zamaric")  # Logger der Entwicklerseite
 
-router = APIRouter()
+router = APIRouter()  # Routen dieses Moduls
 
-# So viele Wochen zeigt die Repo-Kachel, so viele Nachrichten die Nachrichten-Kachel
-REPO_WEEKS = 12
-NOTIFICATIONS = 3
+REPO_WEEK_COUNT = 12  # Zahl der Wochen in der Repo-Kachel
+NOTIFICATION_COUNT = 3  # Zahl der Nachrichten in der Nachrichten-Kachel
 
-# Länger wartet die Übersicht auf keinen Teil. Ein hängender Teil hält so die
-# anderen nicht auf und nginx (120 s) bricht nie die ganze Antwort ab.
-PART_TIMEOUT_SECONDS = 15
+# Damit hält ein hängender Teil die anderen nicht auf, und nginx (120 s) bricht nie die ganze Antwort ab
+SECTION_TIMEOUT_SECONDS = 15  # Längste Wartezeit der Übersicht auf einen Teil
 
-# Integrität und Speicher ändern sich selten und sind die teuersten Abfragen.
-# Sie laufen deshalb höchstens alle 5 Minuten, nicht bei jeder Abfrage.
-SLOW_PART_CACHE_SECONDS = 5 * 60
-slow_part_cache: dict[str, tuple[float, dict]] = {}
+# Integrität und Speicher ändern sich selten und sind die teuersten Abfragen
+SLOW_SECTION_CACHE_SECONDS = 5 * 60  # Gültigkeit der gemerkten langsamen Teile in Sekunden
+slow_section_cache: dict[str, tuple[float, dict]] = {}  # Gemerkte langsame Teile: Name → (Zeitpunkt, Ergebnis)
 
 
-async def part(name: str, load) -> dict:
-    """Führt einen Teil aus und packt Ergebnis oder festen Fehlercode ein.
-
-    Details landen nur im Log, nie in der Antwort.
-    """
-    try:
-        return {"data": await asyncio.wait_for(load(), PART_TIMEOUT_SECONDS)}
-    except TimeoutError:
-        logger.warning("Übersicht: %s → timeout (%d s)", name, PART_TIMEOUT_SECONDS)
-        return {"error": "timeout"}
-    except ApiError as error:
-        logger.warning("Übersicht: %s → %s%s", name, error.code, f" ({error.detail})" if error.detail else "")
-        return {"error": error.code}
-    except (PostgrestAPIError, httpx.HTTPError) as error:
-        mapped = database_error(error)
-        logger.warning("Übersicht: %s → %s (%s)", name, mapped.code, type(error).__name__)
-        return {"error": mapped.code}
-    except Exception as error:
-        logger.error("Übersicht: %s → internal_error (%s)", name, type(error).__name__, exc_info=error)
-        return {"error": "internal_error"}
-
-
-async def cached_part(name: str, load) -> dict:
-    """Wie load(), aber das Ergebnis gilt SLOW_PART_CACHE_SECONDS. Fehler werden nicht gemerkt."""
-    cached = slow_part_cache.get(name)
-    if cached is not None and time.monotonic() - cached[0] < SLOW_PART_CACHE_SECONDS:
-        return cached[1]
-    result = await load()
-    slow_part_cache[name] = (time.monotonic(), result)
-    return result
-
-
-def down_since(samples: list[dict]) -> str | None:
-    """Erste fehlgeschlagene Messung der laufenden Ausfallserie, None wenn die letzte ok war."""
-    start = None
-    for sample in reversed(samples):
-        if sample["ok"]:
-            break
-        start = sample["at"]
-    return start
-
-
-async def latency_summary() -> dict:
-    return summarize_samples(list(monitor.samples))
-
-
-async def storage_latency_summary() -> dict:
-    return summarize_samples(list(monitor.storage_samples))
-
-
-def summarize_samples(samples: list[dict]) -> dict:
-    reachable = [sample["ms"] for sample in samples if sample["ok"] and sample["ms"] is not None]
-    return {
-        "last": samples[-1] if samples else None,
-        "down_since": down_since(samples),
-        "median_ms": round(statistics.median(reachable)) if reachable else None,
-        "failures": sum(1 for sample in samples if not sample["ok"]),
-        "samples": len(samples),
-    }
-
-
-async def ci_summary() -> dict:
-    ci = await repo.load_ci()
-    return {
-        "configured": ci["configured"],
-        "workflow": settings.github_workflow,
-        "latest": ci["runs"][0] if ci["runs"] else None,
-    }
-
-
-async def integrity_summary(client: AsyncClient) -> dict:
-    findings = await rpc_all(
-        client, "integrity_report", ["check_name", "table_name", "row_id", "song_id", "detail"], {"files": await all_files(client)}
-    )
-    return {
-        "errors": sum(1 for finding in findings if finding["severity"] == "error"),
-        "warnings": sum(1 for finding in findings if finding["severity"] == "warning"),
-    }
-
-
-async def cron_summary(client: AsyncClient) -> dict:
-    """Letzter Lauf und Fehlschläge der letzten 24 Stunden. cron_runs liefert neueste zuerst."""
-    runs = await rpc_rows(client, "cron_runs", {"max_rows": CRON_RUNS})
-    since = datetime.now(timezone.utc) - timedelta(hours=24)
-    failed = sum(
-        1
-        for run in runs
-        if run["status"] == "failed" and run["started_at"] and datetime.fromisoformat(run["started_at"]) >= since
-    )
-    return {"latest": runs[0] if runs else None, "failed_24h": failed}
-
-
-async def count_rows(client: AsyncClient, table: str, where=None) -> int:
-    """Zählt Zeilen, ohne sie zu laden (HEAD-Anfrage mit count=exact)."""
-    query = client.table(table).select("id", count=CountMethod.exact, head=True)
-    if where is not None:
-        query = where(query)
-    return (await query.execute()).count or 0
-
-
-async def content_summary(client: AsyncClient) -> dict:
-    """Zahlen für die Inhalt-Kachel. Admins sehen über RLS auch wartende Zeilen.
-
-    Playbacks, Noten und Einzähler zählen nur sichtbare Zeilen: Wartende
-    Änderungen (release_at gesetzt) wären sonst doppelt gezählt.
-    """
-    visible = lambda query: query.is_("release_at", "null")
-    songs, pending_songs, playbacks, sheet_music, count_ins, categories = await asyncio.gather(
-        count_rows(client, "song"),
-        count_rows(client, "song", lambda query: query.gt("release_at", now_iso())),
-        count_rows(client, "playback", visible),
-        count_rows(client, "sheet_music", visible),
-        count_rows(client, "count_in", visible),
-        count_rows(client, "category"),
-    )
-    return {
-        "songs": songs,
-        "pending_songs": pending_songs,
-        "playbacks": playbacks,
-        "sheet_music": sheet_music,
-        "count_ins": count_ins,
-        "categories": categories,
-    }
-
-
-async def repo_summary() -> dict:
-    head = await repo.current_head()
-    commits = await repo.load_commits(head, 0, 1)
-    weeks = await repo.commit_weeks(head, REPO_WEEKS)
-    return {
-        "head": head,
-        "fetched_at": repo.fetched_at(),
-        "latest": commits["commits"][0] if commits["commits"] else None,
-        "this_week": weeks[-1]["commits"] if weeks else 0,
-        "last_week": weeks[-2]["commits"] if len(weeks) > 1 else 0,
-        "weeks": weeks,
-    }
-
-
-async def releases_summary(client: AsyncClient) -> dict:
-    pending = await rpc_all(client, "pending_releases", ["release_at", "song_id"])
-    return {"next": pending[0] if pending else None, "more": max(0, len(pending) - 1)}
-
-
-async def storage_summary(client: AsyncClient) -> dict:
-    buckets = await rpc_rows(client, "storage_usage", {"files": await all_files(client)})
-    return {"buckets": buckets, "total_bytes": sum(bucket["total_bytes"] or 0 for bucket in buckets)}
-
-
-async def notifications_summary(client: AsyncClient) -> dict:
-    return {"latest": await rpc_rows(client, "notification_feed", {"max_rows": NOTIFICATIONS})}
-
+# Endpunkt
 
 # Verlängert die Session nicht, die Website fragt das jede Minute ab.
 @router.get("/api/overview")
-async def get_overview(session: Session = Depends(existing_session)) -> dict:
+async def get_overview(session: Session = Depends(require_session_without_extending)) -> dict:
     # Ist Supabase gerade nicht erreichbar (Token nicht erneuerbar, aber nicht
     # abgelehnt), bekommen nur die Supabase-Teile den Fehler. Antwortzeit,
     # GitHub und Repo kommen trotzdem. Eine abgelehnte Session bleibt 401.
     try:
-        client = await fresh_client(session)
+        client = await get_fresh_client(session)
     except ApiError as error:
         if error.code != "database_failed":
             raise
         logger.warning("Übersicht: Supabase-Teile → database_failed (%s)", error.detail)
         client = None
 
-    def supabase_part(name: str, load):
+    def run_supabase_section(name: str, load):
         if client is None:
             return asyncio.sleep(0, {"error": "database_failed"})
-        return part(name, lambda: load(client))
+        return run_section(name, lambda: load(client))
 
-    names = (
+    section_names = (
         "latency",
         "storage_latency",
         "ci",
@@ -227,16 +76,191 @@ async def get_overview(session: Session = Depends(existing_session)) -> dict:
         "storage",
         "notifications",
     )
-    results = await asyncio.gather(
-        part("latency", latency_summary),
-        part("storage_latency", storage_latency_summary),
-        part("ci", ci_summary),
-        supabase_part("integrity", lambda client: cached_part("integrity", lambda: integrity_summary(client))),
-        supabase_part("cron", cron_summary),
-        supabase_part("content", content_summary),
-        part("repo", repo_summary),
-        supabase_part("releases", releases_summary),
-        supabase_part("storage", lambda client: cached_part("storage", lambda: storage_summary(client))),
-        supabase_part("notifications", notifications_summary),
+    section_results = await asyncio.gather(
+        run_section("latency", summarize_latency),
+        run_section("storage_latency", summarize_storage_latency),
+        run_section("ci", summarize_ci),
+        run_supabase_section("integrity", lambda client: load_with_cache("integrity", lambda: summarize_integrity(client))),
+        run_supabase_section("cron", summarize_cron),
+        run_supabase_section("content", summarize_content),
+        run_section("repo", summarize_repo),
+        run_supabase_section("releases", summarize_releases),
+        run_supabase_section("storage", lambda client: load_with_cache("storage", lambda: summarize_storage(client))),
+        run_supabase_section("notifications", summarize_notifications),
     )
-    return {"generated_at": now_iso(), **dict(zip(names, results))}
+    return {"generated_at": get_now_iso(), **dict(zip(section_names, section_results))}
+
+
+# Teile ausführen
+
+async def run_section(name: str, load) -> dict:
+    """Führt einen Teil aus und packt das Ergebnis oder einen festen Fehlercode ein
+
+    Details landen nur im Log, nie in der Antwort
+    """
+    try:
+        return {"data": await asyncio.wait_for(load(), SECTION_TIMEOUT_SECONDS)}
+    except TimeoutError:
+        logger.warning("Übersicht: %s → timeout (%d s)", name, SECTION_TIMEOUT_SECONDS)
+        return {"error": "timeout"}
+    except ApiError as error:
+        logger.warning("Übersicht: %s → %s%s", name, error.code, f" ({error.detail})" if error.detail else "")
+        return {"error": error.code}
+    except (PostgrestAPIError, httpx.HTTPError) as error:
+        translated_error = translate_database_error(error)
+        logger.warning("Übersicht: %s → %s (%s)", name, translated_error.code, type(error).__name__)
+        return {"error": translated_error.code}
+    except Exception as error:
+        logger.error("Übersicht: %s → internal_error (%s)", name, type(error).__name__, exc_info=error)
+        return {"error": "internal_error"}
+
+
+async def load_with_cache(name: str, load) -> dict:
+    """Lädt wie [load], merkt das Ergebnis aber SLOW_SECTION_CACHE_SECONDS lang
+
+    Fehler werden nicht gemerkt
+    """
+    cache_entry = slow_section_cache.get(name)
+    if cache_entry is not None and time.monotonic() - cache_entry[0] < SLOW_SECTION_CACHE_SECONDS:
+        return cache_entry[1]
+    loaded_section = await load()
+    slow_section_cache[name] = (time.monotonic(), loaded_section)
+    return loaded_section
+
+
+# Antwortzeit
+
+async def summarize_latency() -> dict:
+    """Fasst die Messungen der Antwortzeit von Supabase zusammen"""
+    return summarize_samples(list(monitor.supabase_samples))
+
+
+async def summarize_storage_latency() -> dict:
+    """Fasst die Messungen der Antwortzeit des Storage-Workers zusammen"""
+    return summarize_samples(list(monitor.storage_samples))
+
+
+def summarize_samples(samples: list[dict]) -> dict:
+    reachable_milliseconds = [sample["ms"] for sample in samples if sample["ok"] and sample["ms"] is not None]
+    return {
+        "last": samples[-1] if samples else None,
+        "down_since": find_down_since(samples),
+        "median_ms": round(statistics.median(reachable_milliseconds)) if reachable_milliseconds else None,
+        "failures": sum(1 for sample in samples if not sample["ok"]),
+        "samples": len(samples),
+    }
+
+
+def find_down_since(samples: list[dict]) -> str | None:
+    """Gibt den Zeitpunkt der ersten fehlgeschlagenen Messung der laufenden Ausfallserie zurück
+
+    None, wenn die letzte Messung ok war
+    """
+    first_failed_at = None
+    for sample in reversed(samples):
+        if sample["ok"]:
+            break
+        first_failed_at = sample["at"]
+    return first_failed_at
+
+
+# GitHub und Repo
+
+async def summarize_ci() -> dict:
+    ci_status = await repo.load_ci()
+    return {
+        "configured": ci_status["configured"],
+        "workflow": settings.github_workflow,
+        "latest": ci_status["runs"][0] if ci_status["runs"] else None,
+    }
+
+
+async def summarize_repo() -> dict:
+    head_commit_hash = await repo.read_current_head()
+    commit_page = await repo.load_commits(head_commit_hash, 0, 1)
+    commit_weeks = await repo.load_commit_weeks(head_commit_hash, REPO_WEEK_COUNT)
+    return {
+        "head": head_commit_hash,
+        "fetched_at": repo.read_fetched_at(),
+        "latest": commit_page["commits"][0] if commit_page["commits"] else None,
+        "this_week": commit_weeks[-1]["commits"] if commit_weeks else 0,
+        "last_week": commit_weeks[-2]["commits"] if len(commit_weeks) > 1 else 0,
+        "weeks": commit_weeks,
+    }
+
+
+# Supabase
+
+async def summarize_integrity(client: AsyncClient) -> dict:
+    findings = await call_rpc_paged(
+        client, "integrity_report", ["check_name", "table_name", "row_id", "song_id", "detail"], {"files": await list_all_files(client)}
+    )
+    return {
+        "errors": sum(1 for finding in findings if finding["severity"] == "error"),
+        "warnings": sum(1 for finding in findings if finding["severity"] == "warning"),
+    }
+
+
+async def summarize_cron(client: AsyncClient) -> dict:
+    """Gibt den letzten Lauf und die Zahl der Fehlschläge der letzten 24 Stunden zurück
+
+    cron_runs liefert die neuesten zuerst
+    """
+    runs = await call_rpc(client, "cron_runs", {"max_rows": MAXIMUM_CRON_RUNS})
+    failure_window_start = datetime.now(timezone.utc) - timedelta(hours=24)
+    failed_run_count = sum(
+        1
+        for run in runs
+        if run["status"] == "failed" and run["started_at"] and datetime.fromisoformat(run["started_at"]) >= failure_window_start
+    )
+    return {"latest": runs[0] if runs else None, "failed_24h": failed_run_count}
+
+
+async def summarize_content(client: AsyncClient) -> dict:
+    """Zählt die Zeilen für die Inhalt-Kachel, Admins sehen über RLS auch wartende
+
+    Playbacks, Noten und Einzähler zählen nur sichtbare Zeilen, wartende
+    Änderungen (release_at gesetzt) wären sonst doppelt gezählt
+    """
+    filter_visible = lambda query: query.is_("release_at", "null")
+    song_count, pending_song_count, playback_count, sheet_music_count, count_in_count, category_count = await asyncio.gather(
+        count_rows(client, "song"),
+        count_rows(client, "song", lambda query: query.gt("release_at", get_now_iso())),
+        count_rows(client, "playback", filter_visible),
+        count_rows(client, "sheet_music", filter_visible),
+        count_rows(client, "count_in", filter_visible),
+        count_rows(client, "category"),
+    )
+    return {
+        "songs": song_count,
+        "pending_songs": pending_song_count,
+        "playbacks": playback_count,
+        "sheet_music": sheet_music_count,
+        "count_ins": count_in_count,
+        "categories": category_count,
+    }
+
+
+async def count_rows(client: AsyncClient, table: str, filter_query=None) -> int:
+    """Zählt Zeilen, ohne sie zu laden (HEAD-Anfrage mit count=exact)"""
+    query = client.table(table).select("id", count=CountMethod.exact, head=True)
+    if filter_query is not None:
+        query = filter_query(query)
+    return (await query.execute()).count or 0
+
+
+async def summarize_releases(client: AsyncClient) -> dict:
+    """Gibt die nächste wartende Freigabe und die Zahl der weiteren zurück"""
+    pending_releases = await call_rpc_paged(client, "pending_releases", ["release_at", "song_id"])
+    return {"next": pending_releases[0] if pending_releases else None, "more": max(0, len(pending_releases) - 1)}
+
+
+async def summarize_storage(client: AsyncClient) -> dict:
+    """Gibt die Belegung je Bucket und die Summe aller Buckets in Bytes zurück"""
+    buckets = await call_rpc(client, "storage_usage", {"files": await list_all_files(client)})
+    return {"buckets": buckets, "total_bytes": sum(bucket["total_bytes"] or 0 for bucket in buckets)}
+
+
+async def summarize_notifications(client: AsyncClient) -> dict:
+    """Gibt die neuesten NOTIFICATION_COUNT Nachrichten zurück"""
+    return {"latest": await call_rpc(client, "notification_feed", {"max_rows": NOTIFICATION_COUNT})}

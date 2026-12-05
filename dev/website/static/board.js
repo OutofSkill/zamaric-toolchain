@@ -1,13 +1,17 @@
-import { confirmDialog, errorMessage, formatRelative, h, icon, prefersReducedMotion, renderMarkdown, request, SessionExpired } from "./app.js";
+// Pakete
 import Sortable from "./vendor/sortable.esm.js";
 
-const columnTitleMaximum = 200;
-const cardTitleMaximum = 200;
-const cardBodyMaximum = 20000;
-const columnMinimumWidth = 280;
-const columnMaximumWidth = 480;
-const addColumnWidth = 56;
-const cardColors = [
+// Eigene Dateien
+import { createElement, createIcon, describeError, formatRelativeTime, prefersReducedMotion, renderMarkdown, request, SessionExpired, showConfirmDialog } from "./app.js";
+
+const maximumColumnTitleLength = 200; // Höchstlänge eines Spaltentitels
+const maximumCardTitleLength = 200; // Höchstlänge eines Kartentitels
+const maximumCardBodyLength = 20000; // Höchstlänge des Kartentexts
+const minimumColumnWidth = 280; // Mindestbreite einer Spalte in px
+const maximumColumnWidth = 480; // Höchstbreite einer Spalte in px
+const narrowAddColumnWidth = 56; // Breite des schmalen Zettels „+ Spalte“ in px
+const clickLockAfterDragMilliseconds = 300; // Sperre für Klicks auf Karten nach dem Ziehen
+const cardColors = [ // Wählbare Kartenfarben mit deutschem Namen
   { value: "default", label: "Standard" },
   { value: "red", label: "Rot" },
   { value: "orange", label: "Orange" },
@@ -16,103 +20,118 @@ const cardColors = [
   { value: "blue", label: "Blau" },
   { value: "purple", label: "Lila" },
 ];
-const cardColorValues = new Set(cardColors.map((color) => color.value));
+const cardColorValues = new Set(cardColors.map((color) => color.value)); // Gültige Werte der Kartenfarben
 
-function cardColor(card) {
-  return cardColorValues.has(card?.color) ? card.color : "default";
-}
+let board = null; // Geladenes Board mit Spalten und Karten
+let sortables = []; // Sortable-Instanzen der Spalten und Kartenlisten
+let columnsElement = null; // Container der Spalten
+let addColumnElement = null; // Zettel „+ Spalte“ rechts neben den Spalten
+let scrollerElement = null; // Scrollbare Fläche des Boards
+let statusElement = null; // Statuszeile für Meldungen
+let statusTimer = null; // Timer zum Leeren der Statuszeile
+let openedMenu = null; // Offenes Spaltenmenü mit Button und Menü-Element
+let signal = null; // AbortSignal der aktuellen Ansicht
+let isCreatingColumn = false; // Anlegemodus für eine neue Spalte
+let lastDragEndTime = 0; // Zeitpunkt des letzten Ziehens in ms
 
-let board = null;
-let sortables = [];
-let columnsElement = null;
-let addColumnElement = null;
-let scroller = null;
-let statusElement = null;
-let openMenu = null;
-let signal = null;
-let creatingColumn = false;
-let lastDragEnd = 0;
-const clickAfterDragMs = 300;
+// Aufbau
 
 export async function renderBoard(container, options = {}) {
   signal = options.signal ?? null;
   board = null;
-  creatingColumn = false;
-  statusElement = h("p", { class: "board-status", role: "status", "aria-live": "polite" });
-  columnsElement = h("div", { class: "board-columns" });
+  isCreatingColumn = false;
+  statusElement = createElement("p", { class: "board-status", role: "status", "aria-live": "polite" });
+  columnsElement = createElement("div", { class: "board-columns" });
   // „+ Spalte“ steht wie „+ Karte“ als leerer Zettel rechts neben der letzten Spalte
-  addColumnElement = h(
+  addColumnElement = createElement(
     "button",
     { class: "add-column", type: "button", "data-focus-key": "new-column", "aria-label": "Spalte anlegen", hidden: true, onclick: startNewColumn },
-    icon("plus", 18),
-    h("span", { "aria-hidden": "true" }, "Spalte"),
+    createIcon("plus", 18),
+    createElement("span", { "aria-hidden": "true" }, "Spalte"),
   );
-  scroller = h(
+  scrollerElement = createElement(
     "div",
     { class: "board", role: "region", "aria-label": "Spalten", tabindex: "0" },
-    h("div", { class: "board-row" }, columnsElement, addColumnElement),
+    createElement("div", { class: "board-row" }, columnsElement, addColumnElement),
   );
   container.replaceChildren(
-    h(
+    createElement(
       "section",
       { class: "page page-board" },
-      h("h1", { class: "visually-hidden" }, "Board"),
-      h("div", { class: "board-surface" }, scroller, statusElement),
+      createElement("h1", { class: "visually-hidden" }, "Board"),
+      createElement("div", { class: "board-surface" }, scrollerElement, statusElement),
     ),
   );
   const resizeObserver = new ResizeObserver(() => fitColumns());
-  resizeObserver.observe(scroller);
+  resizeObserver.observe(scrollerElement);
   signal?.addEventListener("abort", () => {
     resizeObserver.disconnect();
     destroySortables();
     closeMenu();
   });
-  document.addEventListener("pointerdown", onOutsidePointer, { signal });
-  document.addEventListener("keydown", onDocumentKey, { signal });
-  await load();
+  document.addEventListener("pointerdown", onDocumentPointerDown, { signal });
+  document.addEventListener("keydown", onDocumentKeyDown, { signal });
+  await loadBoard();
 }
 
-async function load() {
-  // Beim Neuladen bleiben die alten Spalten stehen, bis die neuen da sind
-  if (!board) columnsElement.replaceChildren(h("p", { class: "loading" }, "Lädt …"));
-  const data = await request("/api/board", { signal });
-  if (signal?.aborted) return;
-  board = { columns: Array.isArray(data?.columns) ? data.columns : [] };
-  if (statusElement?.classList.contains("board-status-error")) {
-    statusElement.classList.remove("board-status-error");
-    statusElement.replaceChildren();
-  }
-  draw();
+function startNewColumn() {
+  if (!board) return;
+  isCreatingColumn = true;
+  drawBoard({ focusSelector: ".column-new input" });
+  columnsElement.querySelector(".column-new")?.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", inline: "end", block: "nearest" });
 }
 
-async function reload(failureMessage, cause) {
-  try {
-    await load();
-    if (failureMessage) notify(`${failureMessage} ${errorMessage(cause)}`);
-  } catch (error) {
-    if (error instanceof SessionExpired || signal?.aborted) return;
-    // Board evtl. nicht aktuell: Fehler bleibt stehen, bis neu geladen ist
-    notify(`${failureMessage ?? "Laden fehlgeschlagen."} ${errorMessage(error?.code)}`, { retry: true });
+function onDocumentPointerDown(event) {
+  if (!openedMenu) return;
+  if (openedMenu.menuElement.contains(event.target) || openedMenu.menuButton.contains(event.target)) return;
+  closeMenu();
+}
+
+function onDocumentKeyDown(event) {
+  if (event.key === "Escape" && openedMenu) {
+    event.preventDefault();
+    closeMenu({ shouldRestoreFocus: true });
   }
 }
 
-function notify(message, { retry = false } = {}) {
-  if (!statusElement) return;
-  clearTimeout(notify.timer);
-  statusElement.classList.toggle("board-status-error", retry);
-  if (!retry) {
-    statusElement.replaceChildren(message);
-    notify.timer = setTimeout(() => {
-      if (statusElement) statusElement.replaceChildren();
-    }, 6000);
-    return;
+// Spalten so breit, dass im Ruhezustand nur ganze Spalten zu sehen sind. Weniger
+// Spalten als Platz werden breiter, höchstens maximumColumnWidth.
+// Passen alle Spalten, bleibt rechts Platz für den schmalen Zettel „+ Spalte“.
+// Passen sie nicht, scrollt das Board; „+ Spalte“ steht am Ende und ist dann so
+// breit wie eine Spalte, damit auch am Ende des Scrollens keine Spalte angeschnitten ist.
+function fitColumns() {
+  if (!scrollerElement || !columnsElement) return;
+  const scrollerStyle = getComputedStyle(scrollerElement);
+  const availableWidth = scrollerElement.clientWidth - parseFloat(scrollerStyle.paddingLeft) - parseFloat(scrollerStyle.paddingRight);
+  if (availableWidth <= 0) return;
+  const columnGap = parseFloat(getComputedStyle(columnsElement).columnGap) || 0;
+  const wantedColumnCount = Math.max(1, (board?.columns.length ?? 0) + (isCreatingColumn ? 1 : 0));
+  const isAddColumnShown = !isCreatingColumn;
+  const roomForColumns = isAddColumnShown ? availableWidth - narrowAddColumnWidth - columnGap : availableWidth;
+  const fittingCountBesideAddColumn = Math.max(1, Math.floor((roomForColumns + columnGap) / (minimumColumnWidth + columnGap)));
+  let columnWidth;
+  let addColumnWidth = narrowAddColumnWidth;
+  if (wantedColumnCount <= fittingCountBesideAddColumn) {
+    columnWidth = Math.min(maximumColumnWidth, (roomForColumns - (wantedColumnCount - 1) * columnGap) / wantedColumnCount);
+  } else {
+    const fittingCountAcrossFullWidth = Math.max(1, Math.floor((availableWidth + columnGap) / (minimumColumnWidth + columnGap)));
+    // Ohne Abrunden: sonst ragt die nächste Spalte um den Rest in die Fläche
+    columnWidth = (availableWidth - (fittingCountAcrossFullWidth - 1) * columnGap) / fittingCountAcrossFullWidth;
+    addColumnWidth = columnWidth;
   }
-  statusElement.replaceChildren(
-    message,
-    " ",
-    h("button", { class: "button small", type: "button", onclick: () => reload() }, "Erneut versuchen"),
-  );
+  const rowElement = columnsElement.parentElement;
+  rowElement.style.setProperty("--column-width", `${columnWidth}px`);
+  rowElement.style.setProperty("--add-column-width", `${addColumnWidth}px`);
+  addColumnElement?.classList.toggle("is-wide", columnsElement.hidden || addColumnWidth !== narrowAddColumnWidth);
 }
+
+/** Baut alle Sortable-Instanzen ab */
+function destroySortables() {
+  for (const sortable of sortables) sortable.destroy();
+  sortables = [];
+}
+
+// Gemeinsam
 
 async function attempt(action, failureMessage) {
   try {
@@ -120,50 +139,83 @@ async function attempt(action, failureMessage) {
     return true;
   } catch (error) {
     if (error instanceof SessionExpired || signal?.aborted) return false;
-    await reload(failureMessage, error?.code);
+    await reloadBoard(failureMessage, error?.code);
     return false;
   }
 }
 
-function plural(count, one, many) {
-  return `${count} ${count === 1 ? one : many}`;
+async function reloadBoard(failureMessage, failureCode) {
+  try {
+    await loadBoard();
+    if (failureMessage) notify(`${failureMessage} ${describeError(failureCode)}`);
+  } catch (error) {
+    if (error instanceof SessionExpired || signal?.aborted) return;
+    // Board evtl. nicht aktuell: Fehler bleibt stehen, bis neu geladen ist
+    notify(`${failureMessage ?? "Laden fehlgeschlagen."} ${describeError(error?.code)}`, { canRetry: true });
+  }
 }
 
-function findColumn(columnId) {
-  return board.columns.find((column) => column.id === columnId);
+function notify(message, { canRetry = false } = {}) {
+  if (!statusElement) return;
+  clearTimeout(statusTimer);
+  statusElement.classList.toggle("board-status-error", canRetry);
+  if (!canRetry) {
+    statusElement.replaceChildren(message);
+    statusTimer = setTimeout(() => {
+      if (statusElement) statusElement.replaceChildren();
+    }, 6000);
+    return;
+  }
+  statusElement.replaceChildren(
+    message,
+    " ",
+    createElement("button", { class: "button small", type: "button", onclick: () => reloadBoard() }, "Erneut versuchen"),
+  );
 }
 
-function destroySortables() {
-  for (const sortable of sortables) sortable.destroy();
-  sortables = [];
+// Laden
+
+async function loadBoard() {
+  // Beim Neuladen bleiben die alten Spalten stehen, bis die neuen da sind
+  if (!board) columnsElement.replaceChildren(createElement("p", { class: "loading" }, "Lädt …"));
+  const boardResponse = await request("/api/board", { signal });
+  if (signal?.aborted) return;
+  board = { columns: Array.isArray(boardResponse?.columns) ? boardResponse.columns : [] };
+  if (statusElement?.classList.contains("board-status-error")) {
+    statusElement.classList.remove("board-status-error");
+    statusElement.replaceChildren();
+  }
+  drawBoard();
 }
 
-function draw({ focus } = {}) {
+// Zeichnen
+
+function drawBoard({ focusSelector } = {}) {
   if (!board || signal?.aborted) return;
   closeMenu();
   destroySortables();
 
   // Ohne Spalten steht nur der Zettel „+ Spalte“ da, dann so breit wie eine Spalte
-  const empty = !board.columns.length && !creatingColumn;
-  columnsElement.hidden = empty;
-  addColumnElement.hidden = creatingColumn;
-  addColumnElement.querySelector("span").textContent = empty ? "Spalte anlegen" : "Spalte";
-  if (empty) {
+  const isEmpty = !board.columns.length && !isCreatingColumn;
+  columnsElement.hidden = isEmpty;
+  addColumnElement.hidden = isCreatingColumn;
+  addColumnElement.querySelector("span").textContent = isEmpty ? "Spalte anlegen" : "Spalte";
+  if (isEmpty) {
     columnsElement.replaceChildren();
     fitColumns();
-    if (focus) focusElement(focus);
+    if (focusSelector) focusElement(focusSelector);
     return;
   }
 
-  columnsElement.replaceChildren(...board.columns.map(columnElement), ...(creatingColumn ? [newColumnElement()] : []));
+  columnsElement.replaceChildren(...board.columns.map(createColumnElement), ...(isCreatingColumn ? [createNewColumnElement()] : []));
   fitColumns();
-  const animation = prefersReducedMotion() ? 0 : 160;
+  const animationMilliseconds = prefersReducedMotion() ? 0 : 160;
 
   sortables.push(
     Sortable.create(columnsElement, {
       draggable: ".column",
       handle: ".column-handle",
-      animation,
+      animation: animationMilliseconds,
       delay: 120,
       delayOnTouchOnly: true,
       ghostClass: "is-ghost",
@@ -171,23 +223,23 @@ function draw({ focus } = {}) {
       dragClass: "is-dragging",
       onEnd: (event) => {
         if (event.oldDraggableIndex === event.newDraggableIndex) return;
-        const [column] = board.columns.splice(event.oldDraggableIndex, 1);
-        board.columns.splice(event.newDraggableIndex, 0, column);
-        lastDragEnd = Date.now();
-        setTimeout(() => draw(), 0);
-        void moveColumnOnServer(column.id, event.newDraggableIndex);
+        const [movedColumn] = board.columns.splice(event.oldDraggableIndex, 1);
+        board.columns.splice(event.newDraggableIndex, 0, movedColumn);
+        lastDragEndTime = Date.now();
+        setTimeout(() => drawBoard(), 0);
+        void moveColumnOnServer(movedColumn.id, event.newDraggableIndex);
       },
     }),
   );
 
-  for (const list of columnsElement.querySelectorAll(".card-list")) {
+  for (const cardList of columnsElement.querySelectorAll(".card-list")) {
     sortables.push(
-      Sortable.create(list, {
+      Sortable.create(cardList, {
         group: "cards",
         draggable: ".board-card",
         // Leere Listen füllen die Spalte unter „+ Karte“; so landen Karten auch auf Kopf und „+ Karte“
         emptyInsertThreshold: 96,
-        animation,
+        animation: animationMilliseconds,
         delay: 120,
         delayOnTouchOnly: true,
         ghostClass: "is-ghost",
@@ -198,50 +250,45 @@ function draw({ focus } = {}) {
           const toColumn = findColumn(Number(event.to.dataset.columnId));
           if (!fromColumn || !toColumn) return;
           if (fromColumn === toColumn && event.oldDraggableIndex === event.newDraggableIndex) return;
-          const [card] = fromColumn.cards.splice(event.oldDraggableIndex, 1);
-          toColumn.cards.splice(event.newDraggableIndex, 0, card);
-          lastDragEnd = Date.now();
-          setTimeout(() => draw(), 0);
-          void moveCardOnServer(card.id, toColumn.id, event.newDraggableIndex);
+          const [movedCard] = fromColumn.cards.splice(event.oldDraggableIndex, 1);
+          toColumn.cards.splice(event.newDraggableIndex, 0, movedCard);
+          lastDragEndTime = Date.now();
+          setTimeout(() => drawBoard(), 0);
+          void moveCardOnServer(movedCard.id, toColumn.id, event.newDraggableIndex);
         },
       }),
     );
   }
 
-  for (const body of columnsElement.querySelectorAll(".board-card-body")) {
-    if (body.scrollHeight > body.clientHeight + 1) body.classList.add("is-clipped");
+  for (const cardBody of columnsElement.querySelectorAll(".board-card-body")) {
+    if (cardBody.scrollHeight > cardBody.clientHeight + 1) cardBody.classList.add("is-clipped");
   }
-  if (focus) focusElement(focus);
+  if (focusSelector) focusElement(focusSelector);
 }
 
-// „+ Spalte“ liegt neben der Spaltenliste, nicht in ihr
-function focusElement(selector) {
-  (columnsElement.querySelector(selector) ?? columnsElement.closest(".page")?.querySelector(selector))?.focus();
-}
-
-function columnElement(column, index) {
-  const count = column.cards.length;
+function createColumnElement(column, columnIndex) {
+  const cardCount = column.cards.length;
   const titleId = `column-title-${column.id}`;
-  return h(
+  return createElement(
     "section",
     { class: "column", "data-column-id": String(column.id), "aria-labelledby": titleId },
-    h(
+    createElement(
       "header",
       { class: "column-head" },
-      h("h2", { class: "column-title", id: titleId }, column.title),
-      h(
+      createElement("h2", { class: "column-title", id: titleId }, column.title),
+      createElement(
         "span",
         { class: "column-count mono" },
-        h("span", { "aria-hidden": "true" }, String(count)),
-        h("span", { class: "visually-hidden" }, plural(count, "Karte", "Karten")),
+        createElement("span", { "aria-hidden": "true" }, String(cardCount)),
+        createElement("span", { class: "visually-hidden" }, formatCount(cardCount, "Karte", "Karten")),
       ),
-      h(
+      createElement(
         "button",
         // Nur für die Maus: per Tastatur verschiebt das Menü (nach links/rechts)
         { class: "icon-button column-handle", type: "button", tabindex: "-1", "aria-label": `Spalte „${column.title}“ verschieben (ziehen)`, title: "Ziehen zum Verschieben" },
-        icon("grip", 16),
+        createIcon("grip", 16),
       ),
-      h(
+      createElement(
         "button",
         {
           class: "icon-button column-menu-button",
@@ -250,17 +297,17 @@ function columnElement(column, index) {
           "aria-haspopup": "menu",
           "aria-expanded": "false",
           "data-focus-key": `menu-${column.id}`,
-          onclick: (event) => toggleMenu(event.currentTarget, column, index),
+          onclick: (event) => toggleMenu(event.currentTarget, column, columnIndex),
         },
-        icon("more", 18),
+        createIcon("more", 18),
       ),
     ),
-    h(
+    createElement(
       "div",
       { class: "card-list", "data-column-id": String(column.id) },
-      column.cards.map((card) => cardElement(card, column)),
+      column.cards.map((card) => createCardElement(card, column)),
     ),
-    h(
+    createElement(
       "button",
       {
         class: "add-card",
@@ -269,350 +316,480 @@ function columnElement(column, index) {
         "aria-label": `Karte in „${column.title}“ hinzufügen`,
         onclick: () => openCardEditor(null, column),
       },
-      icon("plus", 16),
+      createIcon("plus", 16),
       "Karte",
     ),
   );
 }
 
-function cardElement(card, column) {
+/** Formatiert [count] mit dem passenden Wort, z. B. „1 Karte“ oder „3 Karten“ */
+function formatCount(count, singular, plural) {
+  return `${count} ${count === 1 ? singular : plural}`;
+}
+
+function createCardElement(card, column) {
   const titleId = `card-title-${card.id}`;
   const hasTitle = card.title.trim() !== "";
-  const open = () => openCardEditor(card, column);
-  return h(
+  const openEditor = () => openCardEditor(card, column);
+  return createElement(
     "article",
     {
       class: "board-card",
-      "data-color": cardColor(card),
+      "data-color": getCardColor(card),
       tabindex: "0",
       "data-card-id": String(card.id),
       "data-focus-key": `card-${card.id}`,
       "aria-labelledby": hasTitle ? titleId : null,
       "aria-keyshortcuts": "Enter",
       onclick: (event) => {
-        if (event.target.closest("a") || Date.now() - lastDragEnd < clickAfterDragMs) return;
-        open();
+        if (event.target.closest("a") || Date.now() - lastDragEndTime < clickLockAfterDragMilliseconds) return;
+        openEditor();
       },
       onkeydown: (event) => {
         if (event.target !== event.currentTarget) return;
         if (event.key === "Enter" || event.key === " ") {
           event.preventDefault();
-          open();
+          openEditor();
         }
       },
     },
-    hasTitle ? h("h3", { class: "board-card-title", id: titleId }, card.title) : null,
-    card.body.trim() ? h("div", { class: "board-card-body markdown" }, renderMarkdown(card.body)) : null,
-    h("p", { class: "board-card-meta muted" }, h("time", { datetime: card.updated_at ?? "" }, card.updated_at ? formatRelative(card.updated_at) : "")),
+    hasTitle ? createElement("h3", { class: "board-card-title", id: titleId }, card.title) : null,
+    card.body.trim() ? createElement("div", { class: "board-card-body markdown" }, renderMarkdown(card.body)) : null,
+    createElement("p", { class: "board-card-meta muted" }, createElement("time", { datetime: card.updated_at ?? "" }, card.updated_at ? formatRelativeTime(card.updated_at) : "")),
   );
 }
 
-// Spalten so breit, dass im Ruhezustand nur ganze Spalten zu sehen sind. Weniger
-// Spalten als Platz werden breiter, höchstens columnMaximumWidth.
-// Passen alle Spalten, bleibt rechts Platz für den schmalen Zettel „+ Spalte“.
-// Passen sie nicht, scrollt das Board; „+ Spalte“ steht am Ende und ist dann so
-// breit wie eine Spalte, damit auch am Ende des Scrollens keine Spalte angeschnitten ist.
-function fitColumns() {
-  if (!scroller || !columnsElement) return;
-  const scrollerStyle = getComputedStyle(scroller);
-  const available = scroller.clientWidth - parseFloat(scrollerStyle.paddingLeft) - parseFloat(scrollerStyle.paddingRight);
-  if (available <= 0) return;
-  const gap = parseFloat(getComputedStyle(columnsElement).columnGap) || 0;
-  const wanted = Math.max(1, (board?.columns.length ?? 0) + (creatingColumn ? 1 : 0));
-  const showsAddColumn = !creatingColumn;
-  const room = showsAddColumn ? available - addColumnWidth - gap : available;
-  const fittingWithAdd = Math.max(1, Math.floor((room + gap) / (columnMinimumWidth + gap)));
-  let width;
-  let addWidth = addColumnWidth;
-  if (wanted <= fittingWithAdd) {
-    width = Math.min(columnMaximumWidth, (room - (wanted - 1) * gap) / wanted);
-  } else {
-    const fitting = Math.max(1, Math.floor((available + gap) / (columnMinimumWidth + gap)));
-    // Ohne Abrunden: sonst ragt die nächste Spalte um den Rest in die Fläche
-    width = (available - (fitting - 1) * gap) / fitting;
-    addWidth = width;
-  }
-  const row = columnsElement.parentElement;
-  row.style.setProperty("--column-width", `${width}px`);
-  row.style.setProperty("--add-column-width", `${addWidth}px`);
-  addColumnElement?.classList.toggle("is-wide", columnsElement.hidden || addWidth !== addColumnWidth);
+/** Gibt die Farbe der Karte zurück, unbekannte Werte als „default“ */
+function getCardColor(card) {
+  return cardColorValues.has(card?.color) ? card.color : "default";
 }
 
-function newColumnElement() {
-  const input = h("input", {
+function createNewColumnElement() {
+  const titleInput = createElement("input", {
     type: "text",
     class: "input",
-    maxlength: String(columnTitleMaximum),
+    maxlength: String(maximumColumnTitleLength),
     placeholder: "Titel der Spalte",
     "aria-label": "Titel der neuen Spalte",
     required: true,
   });
-  const form = h(
+  return createElement(
     "form",
     {
       class: "column-new is-editing",
       onsubmit: async (event) => {
         event.preventDefault();
-        const title = input.value.trim();
+        const title = titleInput.value.trim();
         if (!title) {
-          input.focus();
+          titleInput.focus();
           return;
         }
-        input.disabled = true;
-        const created = await attempt(async () => {
-          const column = await request("/api/board/columns", { method: "POST", body: { title } });
-          board.columns.push({ id: column.id, title: column.title, cards: [] });
+        titleInput.disabled = true;
+        const wasCreated = await attempt(async () => {
+          const createdColumn = await request("/api/board/columns", { method: "POST", body: { title } });
+          board.columns.push({ id: createdColumn.id, title: createdColumn.title, cards: [] });
         }, "Spalte nicht angelegt.");
-        if (!created) return;
-        creatingColumn = true;
-        draw({ focus: ".column-new input" });
+        if (!wasCreated) return;
+        isCreatingColumn = true;
+        drawBoard({ focusSelector: ".column-new input" });
         notify(`Spalte „${title}“ angelegt.`);
       },
       onkeydown: (event) => {
         if (event.key === "Escape") {
           event.preventDefault();
-          creatingColumn = false;
-          draw({ focus: '[data-focus-key="new-column"]' });
+          closeNewColumn();
         }
       },
     },
-    input,
-    h(
+    titleInput,
+    createElement(
       "div",
       { class: "inline-actions" },
-      h(
-        "button",
-        {
-          class: "button small",
-          type: "button",
-          onclick: () => {
-            creatingColumn = false;
-            draw({ focus: '[data-focus-key="new-column"]' });
-          },
-        },
-        "Fertig",
-      ),
-      h("button", { class: "button small primary", type: "submit" }, "Anlegen"),
+      createElement("button", { class: "button small", type: "button", onclick: () => closeNewColumn() }, "Fertig"),
+      createElement("button", { class: "button small primary", type: "submit" }, "Anlegen"),
     ),
   );
-  return form;
 }
 
-function startNewColumn() {
-  if (!board) return;
-  creatingColumn = true;
-  draw({ focus: ".column-new input" });
-  columnsElement.querySelector(".column-new")?.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", inline: "end", block: "nearest" });
+/** Beendet das Anlegen neuer Spalten und fokussiert „+ Spalte“ */
+function closeNewColumn() {
+  isCreatingColumn = false;
+  drawBoard({ focusSelector: '[data-focus-key="new-column"]' });
 }
 
-function startRename(column) {
-  const section = columnsElement.querySelector(`.column[data-column-id="${column.id}"]`);
-  const heading = section?.querySelector(".column-title");
-  if (!heading) return;
-  const input = h("input", {
-    type: "text",
-    class: "input column-title-input",
-    value: column.title,
-    maxlength: String(columnTitleMaximum),
-    "aria-label": "Neuer Titel der Spalte",
-  });
-  let finished = false;
-  const finish = async (save) => {
-    if (finished) return;
-    finished = true;
-    const title = input.value.trim();
-    if (!save || !title || title === column.title) {
-      draw({ focus: `[data-focus-key="menu-${column.id}"]` });
-      return;
-    }
-    column.title = title;
-    draw({ focus: `[data-focus-key="menu-${column.id}"]` });
-    const saved = await attempt(() => request(`/api/board/columns/${column.id}`, { method: "PATCH", body: { title } }), "Umbenennen fehlgeschlagen.");
-    if (saved) notify(`Umbenannt in „${title}“.`);
-  };
-  input.addEventListener("keydown", (event) => {
-    if (event.key === "Enter") {
-      event.preventDefault();
-      finish(true);
-    } else if (event.key === "Escape") {
-      event.preventDefault();
-      event.stopPropagation();
-      finish(false);
-    }
-  });
-  input.addEventListener("blur", () => finish(true));
-  heading.replaceWith(input);
-  input.focus();
-  input.select();
+/** Fokussiert das Element zu [selector], auch „+ Spalte“ neben der Spaltenliste */
+function focusElement(selector) {
+  (columnsElement.querySelector(selector) ?? columnsElement.closest(".page")?.querySelector(selector))?.focus();
 }
 
-async function deleteColumn(column) {
-  const count = column.cards.length;
-  if (count > 0) {
-    const confirmed = await confirmDialog({
-      title: `Spalte „${column.title}“ mit ${plural(count, "Karte", "Karten")} löschen?`,
-      confirmLabel: "Löschen",
-    });
-    if (!confirmed) return;
-  }
-  board.columns = board.columns.filter((entry) => entry !== column);
-  draw({ focus: '[data-focus-key="new-column"]' });
-  const deleted = await attempt(() => request(`/api/board/columns/${column.id}`, { method: "DELETE" }), "Löschen fehlgeschlagen.");
-  if (deleted) notify(`Spalte „${column.title}“ gelöscht.`);
-}
-
-function shiftColumn(column, direction) {
-  const index = board.columns.indexOf(column);
-  const target = index + direction;
-  if (index < 0 || target < 0 || target >= board.columns.length) return;
-  board.columns.splice(index, 1);
-  board.columns.splice(target, 0, column);
-  draw({ focus: `[data-focus-key="menu-${column.id}"]` });
-  void moveColumnOnServer(column.id, target);
-}
-
-async function moveColumnOnServer(columnId, index) {
-  await attempt(() => request(`/api/board/columns/${columnId}/move`, { method: "POST", body: { index } }), "Verschieben fehlgeschlagen.");
-}
-
-async function moveCardOnServer(cardId, columnId, index) {
+async function moveCardOnServer(cardId, columnId, targetIndex) {
   await attempt(
-    () => request(`/api/board/cards/${cardId}/move`, { method: "POST", body: { column_id: columnId, index } }),
+    () => request(`/api/board/cards/${cardId}/move`, { method: "POST", body: { column_id: columnId, index: targetIndex } }),
     "Verschieben fehlgeschlagen.",
   );
 }
 
-function toggleMenu(button, column, index) {
-  if (openMenu?.button === button) {
-    closeMenu({ restoreFocus: true });
+/** Verschiebt die Spalte auf dem Server an die Stelle [targetIndex] */
+async function moveColumnOnServer(columnId, targetIndex) {
+  await attempt(() => request(`/api/board/columns/${columnId}/move`, { method: "POST", body: { index: targetIndex } }), "Verschieben fehlgeschlagen.");
+}
+
+/** Sucht die Spalte mit [columnId] im geladenen Board */
+function findColumn(columnId) {
+  return board.columns.find((column) => column.id === columnId);
+}
+
+// Spaltenmenü
+
+function toggleMenu(menuButton, column, columnIndex) {
+  if (openedMenu?.menuButton === menuButton) {
+    closeMenu({ shouldRestoreFocus: true });
     return;
   }
   closeMenu();
-  const item = (label, action, { danger = false, disabled = false } = {}) =>
-    h(
+  const createMenuItem = (label, onSelect, { isDangerous = false, isDisabled = false } = {}) =>
+    createElement(
       "button",
       {
-        class: danger ? "menu-item danger" : "menu-item",
+        class: isDangerous ? "menu-item danger" : "menu-item",
         type: "button",
         role: "menuitem",
-        disabled,
+        disabled: isDisabled,
         onclick: () => {
           closeMenu();
-          action();
+          onSelect();
         },
       },
       label,
     );
-  const menu = h(
+  const menuElement = createElement(
     "div",
     { class: "menu", role: "menu", "aria-label": `Spalte „${column.title}“` },
-    item("Umbenennen", () => startRename(column)),
-    item("Nach links", () => shiftColumn(column, -1), { disabled: index === 0 }),
-    item("Nach rechts", () => shiftColumn(column, 1), { disabled: index === board.columns.length - 1 }),
-    item("Spalte löschen", () => deleteColumn(column), { danger: true }),
+    createMenuItem("Umbenennen", () => startColumnRename(column)),
+    createMenuItem("Nach links", () => shiftColumn(column, -1), { isDisabled: columnIndex === 0 }),
+    createMenuItem("Nach rechts", () => shiftColumn(column, 1), { isDisabled: columnIndex === board.columns.length - 1 }),
+    createMenuItem("Spalte löschen", () => deleteColumn(column), { isDangerous: true }),
   );
-  menu.addEventListener("keydown", (event) => {
-    const items = [...menu.querySelectorAll(".menu-item:not(:disabled)")];
-    const position = items.indexOf(document.activeElement);
+  menuElement.addEventListener("keydown", (event) => {
+    const enabledItems = [...menuElement.querySelectorAll(".menu-item:not(:disabled)")];
+    const focusedIndex = enabledItems.indexOf(document.activeElement);
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
       const step = event.key === "ArrowDown" ? 1 : -1;
-      items[(position + step + items.length) % items.length]?.focus();
+      enabledItems[(focusedIndex + step + enabledItems.length) % enabledItems.length]?.focus();
     } else if (event.key === "Tab") {
       closeMenu();
     }
   });
-  button.setAttribute("aria-expanded", "true");
-  button.closest(".column-head").append(menu);
-  openMenu = { button, menu };
-  menu.querySelector(".menu-item:not(:disabled)")?.focus();
+  menuButton.setAttribute("aria-expanded", "true");
+  menuButton.closest(".column-head").append(menuElement);
+  openedMenu = { menuButton, menuElement };
+  menuElement.querySelector(".menu-item:not(:disabled)")?.focus();
 }
 
-function closeMenu({ restoreFocus = false } = {}) {
-  if (!openMenu) return;
-  const { button, menu } = openMenu;
-  openMenu = null;
-  button.setAttribute("aria-expanded", "false");
-  menu.remove();
-  if (restoreFocus) button.focus();
+function startColumnRename(column) {
+  const columnSection = columnsElement.querySelector(`.column[data-column-id="${column.id}"]`);
+  const titleHeading = columnSection?.querySelector(".column-title");
+  if (!titleHeading) return;
+  const titleInput = createElement("input", {
+    type: "text",
+    class: "input column-title-input",
+    value: column.title,
+    maxlength: String(maximumColumnTitleLength),
+    "aria-label": "Neuer Titel der Spalte",
+  });
+  let isFinished = false;
+  const finishRename = async (shouldSave) => {
+    if (isFinished) return;
+    isFinished = true;
+    const title = titleInput.value.trim();
+    if (!shouldSave || !title || title === column.title) {
+      drawBoard({ focusSelector: `[data-focus-key="menu-${column.id}"]` });
+      return;
+    }
+    column.title = title;
+    drawBoard({ focusSelector: `[data-focus-key="menu-${column.id}"]` });
+    const wasSaved = await attempt(() => request(`/api/board/columns/${column.id}`, { method: "PATCH", body: { title } }), "Umbenennen fehlgeschlagen.");
+    if (wasSaved) notify(`Umbenannt in „${title}“.`);
+  };
+  titleInput.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      finishRename(true);
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      finishRename(false);
+    }
+  });
+  titleInput.addEventListener("blur", () => finishRename(true));
+  titleHeading.replaceWith(titleInput);
+  titleInput.focus();
+  titleInput.select();
 }
 
-function onOutsidePointer(event) {
-  if (!openMenu) return;
-  if (openMenu.menu.contains(event.target) || openMenu.button.contains(event.target)) return;
-  closeMenu();
+function shiftColumn(column, direction) {
+  const currentIndex = board.columns.indexOf(column);
+  const targetIndex = currentIndex + direction;
+  if (currentIndex < 0 || targetIndex < 0 || targetIndex >= board.columns.length) return;
+  board.columns.splice(currentIndex, 1);
+  board.columns.splice(targetIndex, 0, column);
+  drawBoard({ focusSelector: `[data-focus-key="menu-${column.id}"]` });
+  void moveColumnOnServer(column.id, targetIndex);
 }
 
-function onDocumentKey(event) {
-  if (event.key === "Escape" && openMenu) {
-    event.preventDefault();
-    closeMenu({ restoreFocus: true });
+async function deleteColumn(column) {
+  const cardCount = column.cards.length;
+  if (cardCount > 0) {
+    const isConfirmed = await showConfirmDialog({
+      title: `Spalte „${column.title}“ mit ${formatCount(cardCount, "Karte", "Karten")} löschen?`,
+      confirmLabel: "Löschen",
+    });
+    if (!isConfirmed) return;
   }
+  board.columns = board.columns.filter((otherColumn) => otherColumn !== column);
+  drawBoard({ focusSelector: '[data-focus-key="new-column"]' });
+  const wasDeleted = await attempt(() => request(`/api/board/columns/${column.id}`, { method: "DELETE" }), "Löschen fehlgeschlagen.");
+  if (wasDeleted) notify(`Spalte „${column.title}“ gelöscht.`);
 }
 
-function openCardEditor(card, column) {
-  const isNew = card == null;
-  const titleInput = h("input", {
+function closeMenu({ shouldRestoreFocus = false } = {}) {
+  if (!openedMenu) return;
+  const { menuButton, menuElement } = openedMenu;
+  openedMenu = null;
+  menuButton.setAttribute("aria-expanded", "false");
+  menuElement.remove();
+  if (shouldRestoreFocus) menuButton.focus();
+}
+
+// Karteneditor
+
+function openCardEditor(initialCard, initialColumn) {
+  const isNew = initialCard == null;
+  const titleInput = createElement("input", {
     id: "card-title",
     type: "text",
     class: "input",
-    maxlength: String(cardTitleMaximum),
-    value: card?.title ?? "",
+    maxlength: String(maximumCardTitleLength),
+    value: initialCard?.title ?? "",
     placeholder: "Optional",
   });
-  const bodyInput = h("textarea", {
+  const bodyInput = createElement("textarea", {
     id: "card-body",
     class: "input textarea mono-soft",
-    maxlength: String(cardBodyMaximum),
+    maxlength: String(maximumCardBodyLength),
     rows: "10",
     placeholder: "Markdown",
   });
-  bodyInput.value = card?.body ?? "";
-  const columnSelect = h(
+  bodyInput.value = initialCard?.body ?? "";
+  const columnSelect = createElement(
     "select",
     { id: "card-column", class: "input" },
-    board.columns.map((entry) => h("option", { value: String(entry.id), selected: entry === column }, entry.title)),
+    board.columns.map((optionColumn) => createElement("option", { value: String(optionColumn.id), selected: optionColumn === initialColumn }, optionColumn.title)),
   );
-  const initialColor = cardColor(card);
-  const colorPicker = h(
+  const initialColor = getCardColor(initialCard);
+  const colorPicker = createColorPicker(initialColor);
+  const readSelectedColor = () => colorPicker.querySelector(".color-input:checked")?.value ?? "default";
+  const previewElement = createElement("div", { class: "card-preview markdown", id: "card-preview", role: "tabpanel", "aria-labelledby": "tab-preview", hidden: true });
+  const errorElement = createElement("p", { class: "form-error", role: "alert" });
+  const characterCounter = createElement("span", { class: "muted mono field-counter", "aria-live": "off" });
+  const updateCharacterCounter = () => {
+    characterCounter.textContent = `${bodyInput.value.length.toLocaleString("de-DE")} / ${maximumCardBodyLength.toLocaleString("de-DE")}`;
+  };
+  updateCharacterCounter();
+  bodyInput.addEventListener("input", updateCharacterCounter);
+
+  const tabList = createTextTabList(bodyInput, previewElement);
+
+  const originalValues = { title: initialCard?.title ?? "", body: initialCard?.body ?? "", color: initialColor, columnId: initialColumn.id };
+  let savedCard = initialCard;
+  let isMoving = false;
+  const hasUnsavedChanges = () =>
+    titleInput.value !== originalValues.title ||
+    bodyInput.value !== originalValues.body ||
+    readSelectedColor() !== originalValues.color ||
+    Number(columnSelect.value) !== originalValues.columnId;
+
+  const saveButton = createElement(
+    "button",
+    { class: "button primary", type: "submit", title: "⌘/Strg + Enter", "aria-keyshortcuts": "Meta+Enter Control+Enter" },
+    isNew ? "Anlegen" : "Speichern",
+  );
+  let isClosing = false;
+  const closeEditor = (focusKey) => {
+    isClosing = true;
+    dialog.close();
+    dialog.remove();
+    const focusTarget = focusKey ? columnsElement?.querySelector(`[data-focus-key="${focusKey}"]`) : null;
+    focusTarget?.focus();
+  };
+  const requestClose = async () => {
+    if (hasUnsavedChanges()) {
+      const shouldDiscard = await showConfirmDialog({ title: "Änderungen verwerfen?", confirmLabel: "Verwerfen" });
+      if (!shouldDiscard) return;
+    }
+    closeEditor(isNew ? `add-${initialColumn.id}` : `card-${initialCard.id}`);
+  };
+
+  const saveCard = async () => {
+    const title = titleInput.value.trim();
+    const body = bodyInput.value.replace(/\s+$/, "");
+    const color = readSelectedColor();
+    const targetColumn = findColumn(Number(columnSelect.value)) ?? initialColumn;
+    if (!title && !body.trim()) {
+      errorElement.textContent = "Titel oder Text eingeben.";
+      titleInput.focus();
+      return;
+    }
+    errorElement.textContent = "";
+    saveButton.disabled = true;
+    try {
+      if (isNew) {
+        const createdCard = await request("/api/board/cards", { method: "POST", body: { column_id: targetColumn.id, title, body, color } });
+        targetColumn.cards.push(createdCard);
+        closeEditor();
+        drawBoard({ focusSelector: `[data-focus-key="card-${createdCard.id}"]` });
+        notify("Karte angelegt.");
+        return;
+      }
+      // Karten immer über die ID suchen: Nach einem Teilfehler (PATCH ok,
+      // Verschieben nicht) ist das alte Objekt schon ersetzt
+      const findHolderColumn = () => board?.columns.find((boardColumn) => boardColumn.cards.some((boardCard) => boardCard.id === savedCard.id)) ?? null;
+      if (title !== savedCard.title || body !== savedCard.body || color !== getCardColor(savedCard)) {
+        const updatedCard = await request(`/api/board/cards/${savedCard.id}`, { method: "PATCH", body: { title, body, color } });
+        savedCard = { ...savedCard, ...updatedCard };
+        const holderColumn = findHolderColumn();
+        if (holderColumn) holderColumn.cards = holderColumn.cards.map((existingCard) => (existingCard.id === savedCard.id ? savedCard : existingCard));
+        Object.assign(originalValues, { title: savedCard.title, body: savedCard.body, color: getCardColor(savedCard) });
+      }
+      const currentColumn = findHolderColumn() ?? initialColumn;
+      if (targetColumn.id !== currentColumn.id) {
+        const targetIndex = targetColumn.cards.length;
+        isMoving = true;
+        await request(`/api/board/cards/${savedCard.id}/move`, { method: "POST", body: { column_id: targetColumn.id, index: targetIndex } });
+        isMoving = false;
+        currentColumn.cards = currentColumn.cards.filter((otherCard) => otherCard.id !== savedCard.id);
+        targetColumn.cards.push(savedCard);
+        originalValues.columnId = targetColumn.id;
+      }
+      closeEditor();
+      drawBoard({ focusSelector: `[data-focus-key="card-${savedCard.id}"]` });
+      notify("Karte gespeichert.");
+    } catch (error) {
+      if (error instanceof SessionExpired) {
+        saveButton.disabled = false;
+        return;
+      }
+      errorElement.textContent = `Nicht gespeichert. ${describeError(error?.code)}`;
+      saveButton.disabled = false;
+      // Zielspalte kann serverseitig weg sein: Board neu laden, Editor bleibt offen
+      if (isMoving) {
+        isMoving = false;
+        void reloadBoard();
+      }
+    }
+  };
+
+  const deleteButton = isNew
+    ? null
+    : createElement(
+        "button",
+        {
+          class: "button danger",
+          type: "button",
+          onclick: async () => {
+            const isConfirmed = await showConfirmDialog({ title: "Karte löschen?", confirmLabel: "Löschen" });
+            if (!isConfirmed) return;
+            initialColumn.cards = initialColumn.cards.filter((otherCard) => otherCard.id !== initialCard.id);
+            closeEditor();
+            drawBoard({ focusSelector: `[data-focus-key="add-${initialColumn.id}"]` });
+            const wasDeleted = await attempt(() => request(`/api/board/cards/${initialCard.id}`, { method: "DELETE" }), "Löschen fehlgeschlagen.");
+            if (wasDeleted) notify("Karte gelöscht.");
+          },
+        },
+        "Löschen",
+      );
+
+  const editorForm = createElement(
+    "form",
+    {
+      class: "modal-body card-editor",
+      onsubmit: (event) => {
+        event.preventDefault();
+        saveCard();
+      },
+      onkeydown: (event) => {
+        if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+          event.preventDefault();
+          saveCard();
+        }
+      },
+    },
+    createElement(
+      "div",
+      { class: "modal-head" },
+      createElement("h2", { id: "card-editor-title" }, isNew ? "Neue Karte" : "Karte bearbeiten"),
+      createElement("button", { class: "icon-button", type: "button", "aria-label": "Schließen", onclick: requestClose }, createIcon("close", 18)),
+    ),
+    createElement("label", { for: "card-title" }, "Titel"),
+    titleInput,
+    colorPicker,
+    createElement("div", { class: "field-row" }, createElement("label", { for: "card-body" }, "Text"), tabList),
+    bodyInput,
+    previewElement,
+    createElement("div", { class: "field-hint" }, characterCounter),
+    createElement("label", { for: "card-column" }, "Spalte"),
+    columnSelect,
+    errorElement,
+    createElement("div", { class: "modal-actions" }, deleteButton, createElement("span", { class: "spacer" }), createElement("button", { class: "button", type: "button", onclick: requestClose }, "Abbrechen"), saveButton),
+  );
+
+  const dialog = createElement("dialog", { class: "modal card-dialog", "aria-labelledby": "card-editor-title" }, editorForm);
+  dialog.addEventListener("cancel", (event) => {
+    event.preventDefault();
+    if (!isClosing) requestClose();
+  });
+  signal?.addEventListener("abort", () => {
+    if (dialog.isConnected) closeEditor();
+  });
+  document.body.append(dialog);
+  dialog.showModal();
+  (isNew ? bodyInput : titleInput).focus();
+}
+
+function createColorPicker(initialColor) {
+  return createElement(
     "fieldset",
     { class: "color-picker" },
-    h("legend", {}, "Farbe"),
-    h(
+    createElement("legend", {}, "Farbe"),
+    createElement(
       "div",
       { class: "color-options" },
       cardColors.map((color) =>
-        h(
+        createElement(
           "label",
           { class: "color-option", title: color.label },
-          h("input", { type: "radio", name: "card-color", value: color.value, checked: color.value === initialColor, class: "color-input" }),
-          h("span", { class: "color-swatch", "data-color": color.value, "aria-hidden": "true" }),
-          h("span", { class: "visually-hidden" }, color.label),
+          createElement("input", { type: "radio", name: "card-color", value: color.value, checked: color.value === initialColor, class: "color-input" }),
+          createElement("span", { class: "color-swatch", "data-color": color.value, "aria-hidden": "true" }),
+          createElement("span", { class: "visually-hidden" }, color.label),
         ),
       ),
     ),
   );
-  const selectedColor = () => colorPicker.querySelector(".color-input:checked")?.value ?? "default";
-  const preview = h("div", { class: "card-preview markdown", id: "card-preview", role: "tabpanel", "aria-labelledby": "tab-preview", hidden: true });
-  const errorBox = h("p", { class: "form-error", role: "alert" });
-  const counter = h("span", { class: "muted mono field-counter", "aria-live": "off" });
-  const updateCounter = () => {
-    counter.textContent = `${bodyInput.value.length.toLocaleString("de-DE")} / ${cardBodyMaximum.toLocaleString("de-DE")}`;
-  };
-  updateCounter();
-  bodyInput.addEventListener("input", updateCounter);
+}
 
-  const writeTab = h("button", { class: "tab", type: "button", role: "tab", id: "tab-write", "aria-selected": "true", "aria-controls": "card-body" }, "Schreiben");
-  const previewTab = h("button", { class: "tab", type: "button", role: "tab", id: "tab-preview", "aria-selected": "false", "aria-controls": "card-preview", tabindex: "-1" }, "Vorschau");
-  const showPreview = (visible) => {
-    writeTab.setAttribute("aria-selected", String(!visible));
-    previewTab.setAttribute("aria-selected", String(visible));
-    writeTab.tabIndex = visible ? -1 : 0;
-    previewTab.tabIndex = visible ? 0 : -1;
-    bodyInput.hidden = visible;
-    preview.hidden = !visible;
-    if (visible) {
-      preview.replaceChildren(bodyInput.value.trim() ? renderMarkdown(bodyInput.value) : h("p", { class: "muted" }, "Leer."));
+function createTextTabList(bodyInput, previewElement) {
+  const writeTab = createElement("button", { class: "tab", type: "button", role: "tab", id: "tab-write", "aria-selected": "true", "aria-controls": "card-body" }, "Schreiben");
+  const previewTab = createElement("button", { class: "tab", type: "button", role: "tab", id: "tab-preview", "aria-selected": "false", "aria-controls": "card-preview", tabindex: "-1" }, "Vorschau");
+  const showPreview = (isVisible) => {
+    writeTab.setAttribute("aria-selected", String(!isVisible));
+    previewTab.setAttribute("aria-selected", String(isVisible));
+    writeTab.tabIndex = isVisible ? -1 : 0;
+    previewTab.tabIndex = isVisible ? 0 : -1;
+    bodyInput.hidden = isVisible;
+    previewElement.hidden = !isVisible;
+    if (isVisible) {
+      previewElement.replaceChildren(bodyInput.value.trim() ? renderMarkdown(bodyInput.value) : createElement("p", { class: "muted" }, "Leer."));
     }
   };
   writeTab.addEventListener("click", () => {
@@ -620,171 +797,13 @@ function openCardEditor(card, column) {
     bodyInput.focus();
   });
   previewTab.addEventListener("click", () => showPreview(true));
-  const tabList = h("div", { class: "tabs", role: "tablist", "aria-label": "Text" }, writeTab, previewTab);
+  const tabList = createElement("div", { class: "tabs", role: "tablist", "aria-label": "Text" }, writeTab, previewTab);
   tabList.addEventListener("keydown", (event) => {
     if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
     event.preventDefault();
-    const toPreview = previewTab.getAttribute("aria-selected") !== "true";
-    showPreview(toPreview);
-    (toPreview ? previewTab : writeTab).focus();
+    const shouldShowPreview = previewTab.getAttribute("aria-selected") !== "true";
+    showPreview(shouldShowPreview);
+    (shouldShowPreview ? previewTab : writeTab).focus();
   });
-
-  const original = { title: card?.title ?? "", body: card?.body ?? "", color: initialColor, columnId: column.id };
-  let saved = card;
-  let moving = false;
-  const isDirty = () =>
-    titleInput.value !== original.title ||
-    bodyInput.value !== original.body ||
-    selectedColor() !== original.color ||
-    Number(columnSelect.value) !== original.columnId;
-
-  const saveButton = h(
-    "button",
-    { class: "button primary", type: "submit", title: "⌘/Strg + Enter", "aria-keyshortcuts": "Meta+Enter Control+Enter" },
-    isNew ? "Anlegen" : "Speichern",
-  );
-  let closing = false;
-  const close = (focusKey) => {
-    closing = true;
-    dialog.close();
-    dialog.remove();
-    const target = focusKey ? columnsElement?.querySelector(`[data-focus-key="${focusKey}"]`) : null;
-    target?.focus();
-  };
-  const requestClose = async () => {
-    if (isDirty()) {
-      const discard = await confirmDialog({ title: "Änderungen verwerfen?", confirmLabel: "Verwerfen" });
-      if (!discard) return;
-    }
-    close(isNew ? `add-${column.id}` : `card-${card.id}`);
-  };
-
-  const save = async () => {
-    const title = titleInput.value.trim();
-    const body = bodyInput.value.replace(/\s+$/, "");
-    const color = selectedColor();
-    const targetColumn = findColumn(Number(columnSelect.value)) ?? column;
-    if (!title && !body.trim()) {
-      errorBox.textContent = "Titel oder Text eingeben.";
-      titleInput.focus();
-      return;
-    }
-    errorBox.textContent = "";
-    saveButton.disabled = true;
-    try {
-      if (isNew) {
-        const created = await request("/api/board/cards", { method: "POST", body: { column_id: targetColumn.id, title, body, color } });
-        targetColumn.cards.push(created);
-        close();
-        draw({ focus: `[data-focus-key="card-${created.id}"]` });
-        notify("Karte angelegt.");
-        return;
-      }
-      // Karten immer über die ID suchen: Nach einem Teilfehler (PATCH ok,
-      // Verschieben nicht) ist das alte Objekt schon ersetzt
-      const holder = () => board?.columns.find((entry) => entry.cards.some((item) => item.id === saved.id)) ?? null;
-      if (title !== saved.title || body !== saved.body || color !== cardColor(saved)) {
-        const updated = await request(`/api/board/cards/${saved.id}`, { method: "PATCH", body: { title, body, color } });
-        saved = { ...saved, ...updated };
-        const owner = holder();
-        if (owner) owner.cards = owner.cards.map((entry) => (entry.id === saved.id ? saved : entry));
-        Object.assign(original, { title: saved.title, body: saved.body, color: cardColor(saved) });
-      }
-      const currentColumn = holder() ?? column;
-      if (targetColumn.id !== currentColumn.id) {
-        const index = targetColumn.cards.length;
-        moving = true;
-        await request(`/api/board/cards/${saved.id}/move`, { method: "POST", body: { column_id: targetColumn.id, index } });
-        moving = false;
-        currentColumn.cards = currentColumn.cards.filter((entry) => entry.id !== saved.id);
-        targetColumn.cards.push(saved);
-        original.columnId = targetColumn.id;
-      }
-      close();
-      draw({ focus: `[data-focus-key="card-${saved.id}"]` });
-      notify("Karte gespeichert.");
-    } catch (error) {
-      if (error instanceof SessionExpired) {
-        saveButton.disabled = false;
-        return;
-      }
-      errorBox.textContent = `Nicht gespeichert. ${errorMessage(error?.code)}`;
-      saveButton.disabled = false;
-      // Zielspalte kann serverseitig weg sein: Board neu laden, Editor bleibt offen
-      if (moving) {
-        moving = false;
-        void reload();
-      }
-    }
-  };
-
-  const deleteButton = isNew
-    ? null
-    : h(
-        "button",
-        {
-          class: "button danger",
-          type: "button",
-          onclick: async () => {
-            const confirmed = await confirmDialog({ title: "Karte löschen?", confirmLabel: "Löschen" });
-            if (!confirmed) return;
-            column.cards = column.cards.filter((entry) => entry.id !== card.id);
-            close();
-            draw({ focus: `[data-focus-key="add-${column.id}"]` });
-            const deleted = await attempt(() => request(`/api/board/cards/${card.id}`, { method: "DELETE" }), "Löschen fehlgeschlagen.");
-            if (deleted) notify("Karte gelöscht.");
-          },
-        },
-        "Löschen",
-      );
-
-  const form = h(
-    "form",
-    {
-      class: "modal-body card-editor",
-      onsubmit: (event) => {
-        event.preventDefault();
-        save();
-      },
-      onkeydown: (event) => {
-        if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
-          event.preventDefault();
-          save();
-        }
-      },
-    },
-    h(
-      "div",
-      { class: "modal-head" },
-      h("h2", { id: "card-editor-title" }, isNew ? "Neue Karte" : "Karte bearbeiten"),
-      h("button", { class: "icon-button", type: "button", "aria-label": "Schließen", onclick: requestClose }, icon("close", 18)),
-    ),
-    h("label", { for: "card-title" }, "Titel"),
-    titleInput,
-    colorPicker,
-    h("div", { class: "field-row" }, h("label", { for: "card-body" }, "Text"), tabList),
-    bodyInput,
-    preview,
-    h("div", { class: "field-hint" }, counter),
-    h("label", { for: "card-column" }, "Spalte"),
-    columnSelect,
-    errorBox,
-    h("div", { class: "modal-actions" }, deleteButton, h("span", { class: "spacer" }), h("button", { class: "button", type: "button", onclick: requestClose }, "Abbrechen"), saveButton),
-  );
-
-  const dialog = h("dialog", { class: "modal card-dialog", "aria-labelledby": "card-editor-title" }, form);
-  dialog.addEventListener("cancel", (event) => {
-    event.preventDefault();
-    if (!closing) requestClose();
-  });
-  signal?.addEventListener("abort", () => {
-    if (dialog.isConnected) {
-      closing = true;
-      dialog.close();
-      dialog.remove();
-    }
-  });
-  document.body.append(dialog);
-  dialog.showModal();
-  (isNew ? bodyInput : titleInput).focus();
+  return tabList;
 }

@@ -1,14 +1,17 @@
-import {
-  countInTempoFindings,
-  createTypeRules,
-  duplicateLetterIndexes,
-  firstLetterFinding,
-  formatMinutes,
-  variantFindings,
-} from "./content_rules.js";
+// Pakete
 import { sha256 } from "./vendor/sha256.min.js";
 
-export const contentCheckNames = [
+// Eigene Dateien
+import {
+  checkCountInTempo,
+  checkFirstRehearsalMarkAtStart,
+  compareVariants,
+  createVariantRules,
+  findDuplicateRehearsalMarkIndexes,
+  formatMinutes,
+} from "./content_rules.js";
+
+export const contentCheckNames = [ // Prüfnamen in der Reihenfolge der Anzeige
   "ambiguous_type_instrument",
   "duplicate_letter",
   "unknown_type_instrument",
@@ -21,70 +24,128 @@ export const contentCheckNames = [
   "part_without_viewers",
 ];
 
-export function findingKey(finding) {
-  return sha256(JSON.stringify([finding.kind, finding.check, finding.subject, finding.detail]));
+// Auswertung
+
+export function evaluateContent(snapshot, now = new Date()) {
+  const nowMilliseconds = now instanceof Date ? now.getTime() : Number(now);
+  const instruments = (snapshot.instruments ?? []).map(normalizeEntry);
+  const context = {
+    variantRules: createVariantRules(instruments),
+    instrumentLabels: new Map(instruments.map((instrument) => [instrument.id, formatNameWithTransposition(instrument)])),
+  };
+  const findings = [];
+  const sheetMusicUsageByPartId = new Map();
+  for (const song of snapshot.songs ?? []) {
+    const releasedState = buildSongState(song, selectReleasedRows);
+    for (const sheetMusic of releasedState.sheetMusic) {
+      const sheetMusicUsage = sheetMusicUsageByPartId.get(sheetMusic.part_id) ?? { sheetMusicCount: 0, songIds: new Set() };
+      sheetMusicUsage.sheetMusicCount += 1;
+      sheetMusicUsage.songIds.add(song.id);
+      sheetMusicUsageByPartId.set(sheetMusic.part_id, sheetMusicUsage);
+    }
+    if (song.release_at != null && Date.parse(song.release_at) > nowMilliseconds) {
+      const pendingState = { kind: "waiting", release_at: song.release_at };
+      for (const finding of indexFindingsByKey(collectSongFindings(song, releasedState, context)).values()) {
+        findings.push({ ...finding, state: pendingState });
+      }
+      continue;
+    }
+    const visibleFindingsByKey = indexFindingsByKey(collectSongFindings(song, buildSongState(song, selectVisibleRows), context));
+    const pendingReleaseDates = [...(song.count_ins ?? []), ...(song.playbacks ?? []), ...(song.sheet_music ?? [])]
+      .filter(isPending)
+      .map((row) => row.release_at)
+      .sort((left, right) => Date.parse(left) - Date.parse(right));
+    if (pendingReleaseDates.length === 0) {
+      for (const finding of visibleFindingsByKey.values()) findings.push({ ...finding, state: null });
+      continue;
+    }
+    const releaseAt = pendingReleaseDates[0];
+    const releasedFindingsByKey = indexFindingsByKey(collectSongFindings(song, releasedState, context));
+    for (const [key, finding] of visibleFindingsByKey) {
+      const findingState = releasedFindingsByKey.has(key)
+        ? { kind: "visible", release_at: null }
+        : { kind: "fixed", release_at: releaseAt };
+      findings.push({ ...finding, state: findingState });
+    }
+    for (const [key, finding] of releasedFindingsByKey) {
+      if (!visibleFindingsByKey.has(key)) findings.push({ ...finding, state: { kind: "coming", release_at: releaseAt } });
+    }
+  }
+  findings.push(...collectPartFindings(snapshot, sheetMusicUsageByPartId));
+  const checkIndexByName = new Map(contentCheckNames.map((name, index) => [name, index]));
+  return findings.sort(
+    (left, right) =>
+      checkIndexByName.get(left.check) - checkIndexByName.get(right.check) ||
+      (left.song_name ?? "").localeCompare(right.song_name ?? "", "de") ||
+      left.target.localeCompare(right.target, "de") ||
+      left.detail.localeCompare(right.detail, "de"),
+  );
 }
 
-function entryLabel(entry) {
-  return entry.transposition ? `${entry.name} in ${entry.transposition}` : entry.name;
-}
+// Namen
 
+/** Bringt Name und Stimmung eines Instruments oder einer Stimme in die Unicode-Form NFC, fehlende Stimmung wird zu "" */
 function normalizeEntry(entry) {
   return { ...entry, name: entry.name.normalize("NFC"), transposition: (entry.transposition ?? "").normalize("NFC") };
 }
 
-function isPending(row) {
-  return row.release_at != null;
+/** Gibt den Namen mit Stimmung zurück, z. B. „Trompete in B“, ohne Stimmung nur den Namen */
+function formatNameWithTransposition(entry) {
+  return entry.transposition ? `${entry.name} in ${entry.transposition}` : entry.name;
 }
 
-function visibleRows(rows) {
-  return rows.filter((row) => !isPending(row));
-}
-
-function releasedRows(rows) {
-  const visible = visibleRows(rows);
-  const visibleIds = new Set(visible.map((row) => row.id));
-  const replacements = new Map();
-  const added = [];
-  for (const row of rows.filter(isPending)) {
-    if (row.replaces_id != null && visibleIds.has(row.replaces_id)) replacements.set(row.replaces_id, row);
-    else added.push(row);
-  }
-  return [
-    ...visible.map((row) => {
-      const replacement = replacements.get(row.id);
-      return replacement ? { ...replacement, id: row.id, source_id: replacement.id } : row;
-    }),
-    ...added,
-  ];
-}
-
+/** Bringt [text] in die Unicode-Form NFC, andere Werte als Strings bleiben unverändert */
 function normalizeText(text) {
   return typeof text === "string" ? text.normalize("NFC") : text;
 }
 
-function songState(song, selectRows) {
+// Freigabestand
+
+function buildSongState(song, selectRows) {
   return {
     countIns: selectRows(song.count_ins ?? []).map((countIn) => ({ ...countIn, name: normalizeText(countIn.name) })),
     playbacks: selectRows(song.playbacks ?? []).map((playback) => ({
       ...playback,
       type: normalizeText(playback.type),
-      letters: (playback.letters ?? []).map((letter) => ({ ...letter, name: normalizeText(letter.name) })),
+      letters: (playback.letters ?? []).map((rehearsalMark) => ({ ...rehearsalMark, name: normalizeText(rehearsalMark.name) })),
     })),
     sheetMusic: selectRows(song.sheet_music ?? []),
   };
 }
 
-function canSee(playback, instrumentId) {
-  const listed = (playback.instrument_ids ?? []).includes(instrumentId);
-  if (playback.instrument_mode === "only") return listed;
-  if (playback.instrument_mode === "except") return !listed;
-  return true;
+function selectReleasedRows(rows) {
+  const visibleRows = selectVisibleRows(rows);
+  const visibleIds = new Set(visibleRows.map((row) => row.id));
+  const replacementsByReplacedId = new Map();
+  const addedRows = [];
+  for (const row of rows.filter(isPending)) {
+    if (row.replaces_id != null && visibleIds.has(row.replaces_id)) replacementsByReplacedId.set(row.replaces_id, row);
+    else addedRows.push(row);
+  }
+  return [
+    ...visibleRows.map((row) => {
+      const replacement = replacementsByReplacedId.get(row.id);
+      return replacement ? { ...replacement, id: row.id, source_id: replacement.id } : row;
+    }),
+    ...addedRows,
+  ];
 }
 
-function songFindings(song, state, context) {
+/** Gibt die Zeilen ohne ausstehende Freigabe zurück, also den Stand, den die App gerade zeigt */
+function selectVisibleRows(rows) {
+  return rows.filter((row) => !isPending(row));
+}
+
+/** Prüft, ob [row] noch auf ihre Freigabe wartet (release_at gesetzt) */
+function isPending(row) {
+  return row.release_at != null;
+}
+
+// Songfunde
+
+function collectSongFindings(song, songState, context) {
   const findings = [];
-  const add = (check, severity, rowId, target, detail) =>
+  const addFinding = (check, severity, rowId, target, detail) =>
     findings.push({
       kind: "content",
       check,
@@ -97,71 +158,84 @@ function songFindings(song, state, context) {
       target,
       detail,
     });
-  const instrumentNames = (ids) => ids.map((id) => context.instrumentLabels.get(id) ?? `Instrument ${id}`).join(", ");
-  const visibilityText = (playback) => {
-    const names = instrumentNames(playback.instrument_ids ?? []);
-    if (playback.instrument_mode === "only") return `nur für ${names || "niemanden"}`;
-    if (playback.instrument_mode === "except") return `für alle außer ${names}`;
+  const formatInstrumentNames = (instrumentIds) =>
+    instrumentIds.map((id) => context.instrumentLabels.get(id) ?? `Instrument ${id}`).join(", ");
+  const describeVisibility = (playback) => {
+    const instrumentNames = formatInstrumentNames(playback.instrument_ids ?? []);
+    if (playback.instrument_mode === "only") return `nur für ${instrumentNames || "niemanden"}`;
+    if (playback.instrument_mode === "except") return `für alle außer ${instrumentNames}`;
     return "für alle";
   };
-  const countInNames = new Map();
-  for (const countIn of state.countIns) {
-    countInNames.set(countIn.id, countIn.name);
-    if (countIn.source_id != null) countInNames.set(countIn.source_id, countIn.name);
+  const countInNamesById = new Map();
+  for (const countIn of songState.countIns) {
+    countInNamesById.set(countIn.id, countIn.name);
+    if (countIn.source_id != null) countInNamesById.set(countIn.source_id, countIn.name);
   }
-  const allCountInNames = state.countIns.map((countIn) => countIn.name);
+  const allCountInNames = songState.countIns.map((countIn) => countIn.name);
   const sequences = [];
-  for (const playback of state.playbacks) {
+  for (const playback of songState.playbacks) {
     const target = `Playback „${playback.type}“`;
-    const addForPlayback = (check, severity, detail) => add(check, severity, playback.id, target, detail);
-    for (const finding of context.rules.typeSegmentFindings(playback.type)) {
-      addForPlayback(finding.code, finding.severity, finding.replacement ? `${finding.text} → „${finding.replacement}“` : finding.text);
+    const addPlaybackFinding = (check, severity, detail) => addFinding(check, severity, playback.id, target, detail);
+    for (const finding of context.variantRules.checkVariantSegments(playback.type)) {
+      addPlaybackFinding(finding.code, finding.severity, finding.replacement ? `${finding.text} → „${finding.replacement}“` : finding.text);
     }
-    const unseen = context.rules.typeInstrumentIds(playback.type).filter((id) => !canSee(playback, id));
-    if (unseen.length > 0) {
-      addForPlayback("visibility_differs_from_type", "warning", `Im Zusatz genannt, sieht es nicht: ${instrumentNames(unseen)} (${visibilityText(playback)})`);
+    const unseenInstrumentIds = context.variantRules
+      .findVariantInstrumentIds(playback.type)
+      .filter((instrumentId) => !isVisibleToInstrument(playback, instrumentId));
+    if (unseenInstrumentIds.length > 0) {
+      addPlaybackFinding(
+        "visibility_differs_from_type",
+        "warning",
+        `Im Zusatz genannt, sieht es nicht: ${formatInstrumentNames(unseenInstrumentIds)} (${describeVisibility(playback)})`,
+      );
     }
-    const letters = (playback.letters ?? []).map((letter) => ({
-      name: letter.name,
-      position_ms: letter.position_ms,
-      count_in: countInNames.get(letter.count_in_id) ?? "",
+    const rehearsalMarks = (playback.letters ?? []).map((rehearsalMark) => ({
+      name: rehearsalMark.name,
+      position_ms: rehearsalMark.position_ms,
+      count_in: countInNamesById.get(rehearsalMark.count_in_id) ?? "",
     }));
-    if (letters.length === 0) {
-      addForPlayback("playback_without_letters", "warning", "Keine Buchstaben");
+    if (rehearsalMarks.length === 0) {
+      addPlaybackFinding("playback_without_letters", "warning", "Keine Buchstaben");
       continue;
     }
-    for (const index of duplicateLetterIndexes(letters)) {
-      addForPlayback("duplicate_letter", "error", `„${letters[index].name}“ doppelt bei ${formatMinutes(letters[index].position_ms)}`);
+    for (const index of findDuplicateRehearsalMarkIndexes(rehearsalMarks)) {
+      addPlaybackFinding(
+        "duplicate_letter",
+        "error",
+        `„${rehearsalMarks[index].name}“ doppelt bei ${formatMinutes(rehearsalMarks[index].position_ms)}`,
+      );
     }
-    const firstLetter = firstLetterFinding(letters);
-    if (firstLetter) addForPlayback("first_letter_not_at_start", "warning", firstLetter.text);
-    for (const finding of countInTempoFindings(playback.type, letters, allCountInNames)) {
-      addForPlayback("count_in_tempo_mismatch", "warning", finding.text);
+    const firstRehearsalMarkFinding = checkFirstRehearsalMarkAtStart(rehearsalMarks);
+    if (firstRehearsalMarkFinding) addPlaybackFinding("first_letter_not_at_start", "warning", firstRehearsalMarkFinding.text);
+    for (const finding of checkCountInTempo(playback.type, rehearsalMarks, allCountInNames)) {
+      addPlaybackFinding("count_in_tempo_mismatch", "warning", finding.text);
     }
-    sequences.push({ type: playback.type, group: context.rules.variantGroup(playback.type), playback, letters });
+    sequences.push({ variant: playback.type, group: context.variantRules.findVariantGroup(playback.type), playback, rehearsalMarks });
   }
-  for (const finding of variantFindings(sequences)) {
-    add(finding.code, "warning", finding.sequence.playback.id, `Playback „${finding.sequence.type}“`, finding.text);
+  for (const finding of compareVariants(sequences)) {
+    addFinding(finding.code, "warning", finding.sequence.playback.id, `Playback „${finding.sequence.variant}“`, finding.text);
   }
   return findings;
 }
 
-function keyed(findings) {
-  const byKey = new Map();
-  for (const finding of findings) {
-    const key = findingKey(finding);
-    if (!byKey.has(key)) byKey.set(key, { ...finding, key });
-  }
-  return byKey;
+function isVisibleToInstrument(playback, instrumentId) {
+  const isListed = (playback.instrument_ids ?? []).includes(instrumentId);
+  if (playback.instrument_mode === "only") return isListed;
+  if (playback.instrument_mode === "except") return !isListed;
+  return true;
 }
 
-function partFindings(snapshot, sheetCounts) {
-  const viewedPartIds = new Set((snapshot.instrument_parts ?? []).map((entry) => entry.part_id));
+// Stimmenfunde
+
+function collectPartFindings(snapshot, sheetMusicUsageByPartId) {
+  const viewedPartIds = new Set((snapshot.instrument_parts ?? []).map((instrumentPart) => instrumentPart.part_id));
   const findings = [];
   for (const part of (snapshot.parts ?? []).map(normalizeEntry)) {
-    const counts = sheetCounts.get(part.id);
-    if (!counts || viewedPartIds.has(part.id)) continue;
-    const label = entryLabel(part);
+    const sheetMusicUsage = sheetMusicUsageByPartId.get(part.id);
+    if (!sheetMusicUsage || viewedPartIds.has(part.id)) continue;
+    const partLabel = formatNameWithTransposition(part);
+    const sheetMusicCount = sheetMusicUsage.sheetMusicCount;
+    const songCount = sheetMusicUsage.songIds.size;
     findings.push({
       kind: "content",
       check: "part_without_viewers",
@@ -171,62 +245,26 @@ function partFindings(snapshot, sheetCounts) {
       table_name: "part",
       row_id: part.id,
       subject: `part:${part.id}`,
-      target: `Stimme „${label}“`,
-      detail: `„${label}“`,
-      usage: `${counts.sheets} ${counts.sheets === 1 ? "Notenblatt" : "Notenblätter"} in ${counts.songs.size} ${counts.songs.size === 1 ? "Song" : "Songs"}`,
+      target: `Stimme „${partLabel}“`,
+      detail: `„${partLabel}“`,
+      usage: `${sheetMusicCount} ${sheetMusicCount === 1 ? "Notenblatt" : "Notenblätter"} in ${songCount} ${songCount === 1 ? "Song" : "Songs"}`,
     });
   }
-  return [...keyed(findings).values()].map((finding) => ({ ...finding, state: null }));
+  return [...indexFindingsByKey(findings).values()].map((finding) => ({ ...finding, state: null }));
 }
 
-export function evaluateContent(snapshot, now = new Date()) {
-  const nowMs = now instanceof Date ? now.getTime() : Number(now);
-  const instruments = (snapshot.instruments ?? []).map(normalizeEntry);
-  const context = {
-    rules: createTypeRules(instruments),
-    instrumentLabels: new Map(instruments.map((instrument) => [instrument.id, entryLabel(instrument)])),
-  };
-  const findings = [];
-  const sheetCounts = new Map();
-  for (const song of snapshot.songs ?? []) {
-    const released = songState(song, releasedRows);
-    for (const sheet of released.sheetMusic) {
-      const counts = sheetCounts.get(sheet.part_id) ?? { sheets: 0, songs: new Set() };
-      counts.sheets += 1;
-      counts.songs.add(song.id);
-      sheetCounts.set(sheet.part_id, counts);
-    }
-    if (song.release_at != null && Date.parse(song.release_at) > nowMs) {
-      const state = { kind: "waiting", release_at: song.release_at };
-      for (const finding of keyed(songFindings(song, released, context)).values()) findings.push({ ...finding, state });
-      continue;
-    }
-    const visibleFindings = keyed(songFindings(song, songState(song, visibleRows), context));
-    const pendingDates = [...(song.count_ins ?? []), ...(song.playbacks ?? []), ...(song.sheet_music ?? [])]
-      .filter(isPending)
-      .map((row) => row.release_at)
-      .sort((left, right) => Date.parse(left) - Date.parse(right));
-    if (pendingDates.length === 0) {
-      for (const finding of visibleFindings.values()) findings.push({ ...finding, state: null });
-      continue;
-    }
-    const releaseAt = pendingDates[0];
-    const releasedFindings = keyed(songFindings(song, released, context));
-    for (const [key, finding] of visibleFindings) {
-      const state = releasedFindings.has(key) ? { kind: "visible", release_at: null } : { kind: "fixed", release_at: releaseAt };
-      findings.push({ ...finding, state });
-    }
-    for (const [key, finding] of releasedFindings) {
-      if (!visibleFindings.has(key)) findings.push({ ...finding, state: { kind: "coming", release_at: releaseAt } });
-    }
+// Schlüssel
+
+function indexFindingsByKey(findings) {
+  const findingsByKey = new Map();
+  for (const finding of findings) {
+    const key = computeFindingKey(finding);
+    if (!findingsByKey.has(key)) findingsByKey.set(key, { ...finding, key });
   }
-  findings.push(...partFindings(snapshot, sheetCounts));
-  const checkOrder = new Map(contentCheckNames.map((name, index) => [name, index]));
-  return findings.sort(
-    (left, right) =>
-      checkOrder.get(left.check) - checkOrder.get(right.check) ||
-      (left.song_name ?? "").localeCompare(right.song_name ?? "", "de") ||
-      left.target.localeCompare(right.target, "de") ||
-      left.detail.localeCompare(right.detail, "de"),
-  );
+  return findingsByKey;
+}
+
+/** Berechnet den Schlüssel eines Funds als SHA-256 über kind, check, subject und detail; target und usage gehen nicht ein */
+export function computeFindingKey(finding) {
+  return sha256(JSON.stringify([finding.kind, finding.check, finding.subject, finding.detail]));
 }

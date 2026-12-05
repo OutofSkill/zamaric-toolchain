@@ -1,0 +1,123 @@
+{
+  "name": "claude-inline",
+  "displayName": "Claude Inline",
+  "description": "Fragen und Änderungswünsche zu markiertem Code an die laufende Claude-Code-Sitzung im Terminal schicken, Antwort als Popup im Editor.",
+  "publisher": "zamaric",
+  "version": "0.2.0",
+  "private": true,
+  "license": "UNLICENSED",
+  "engines": {
+    "vscode": "^1.93.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "main": "./extension.js",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "claudeInline.ask",
+        "title": "Claude Inline: Frage zur Auswahl"
+      },
+      {
+        "command": "claudeInline.chooseTerminal",
+        "title": "Claude Inline: Terminal wählen"
+      },
+      {
+        "command": "claudeInline.showAnswer",
+        "title": "Claude Inline: Antwort anzeigen"
+      },
+      {
+        "command": "claudeInline.close",
+        "title": "Claude Inline: Schließen"
+      },
+      {
+        "command": "claudeInline.openDiff",
+        "title": "Claude Inline: Vergleich öffnen"
+      },
+      {
+        "command": "claudeInline.keep",
+        "title": "Claude Inline: Änderung behalten"
+      },
+      {
+        "command": "claudeInline.discard",
+        "title": "Claude Inline: Änderung verwerfen"
+      },
+      {
+        "command": "claudeInline.showTerminal",
+        "title": "Claude Inline: Zum Claude-Terminal"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "claudeInline.ask",
+        "key": "ctrl+i",
+        "mac": "cmd+i",
+        "when": "editorTextFocus && !editorReadonly"
+      }
+    ],
+    "menus": {
+      "commandPalette": [
+        {
+          "command": "claudeInline.showAnswer",
+          "when": "false"
+        },
+        {
+          "command": "claudeInline.close",
+          "when": "false"
+        },
+        {
+          "command": "claudeInline.openDiff",
+          "when": "false"
+        },
+        {
+          "command": "claudeInline.keep",
+          "when": "false"
+        },
+        {
+          "command": "claudeInline.discard",
+          "when": "false"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Claude Inline",
+      "properties": {
+        "claudeInline.terminalName": {
+          "type": "string",
+          "default": "",
+          "description": "Name des Terminals, in dem Claude Code läuft. Leer: automatisch erkennen, sonst nachfragen."
+        },
+        "claudeInline.projectsDirectory": {
+          "type": "string",
+          "default": "",
+          "description": "Ordner mit den Gesprächsprotokollen von Claude Code. Leer: ~/.claude/projects (bzw. $CLAUDE_CONFIG_DIR/projects)."
+        },
+        "claudeInline.notifyOnFinish": {
+          "type": "boolean",
+          "default": false,
+          "description": "Hinweis, wenn Claude fertig ist (braucht den Stop-Hook, siehe README)."
+        },
+        "claudeInline.notifyOnAttention": {
+          "type": "boolean",
+          "default": false,
+          "description": "Hinweis, wenn Claude auf eine Freigabe oder Eingabe wartet (braucht den Notification-Hook, siehe README)."
+        },
+        "claudeInline.notificationSound": {
+          "type": "boolean",
+          "default": false,
+          "description": "Ton zu den Hinweisen (nur macOS)."
+        },
+        "claudeInline.answerTimeoutMinutes": {
+          "type": "number",
+          "default": 30,
+          "minimum": 1,
+          "description": "Wie lange auf das Ende der Antwort gewartet wird."
+        }
+      }
+    }
+  }
+}

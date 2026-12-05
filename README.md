@@ -38,6 +38,7 @@ Verwandte Repos:
 zamaric-toolchain/
 ├── upload/                   Upload-Tool (Website, Container, siehe unten)
 ├── dev/                      Entwicklerseite (Website, Container, siehe unten)
+├── vscode-inline/            VS-Code-Erweiterung: Fragen zu markiertem Code an Claude Code im Terminal (siehe README dort)
 └── shared/                   gemeinsamer Code: Python für Login, Sessions, Fehler, Prüfsummen, Dateiinhalt sowie
                               content_rules.js (Inhaltsregeln für Upload-Tool und Entwicklerseite),
                               eingebunden über additional_contexts in den docker-compose-Dateien
@@ -109,14 +110,14 @@ upload/
 | Datei | Inhalt |
 |---|---|
 | `content_rules.js` | JavaScript für die Websites: Ähnlichkeit, Familien, Variantengruppen und Buchstabenvergleich, Einzähler-Tempo, Instrumente im Zusatz, doppelte und erste Buchstaben. Reine Funktionen ohne DOM, liefern Funde mit Text; Pfad und Meldungscode setzt der Aufrufer (`check.js` im Upload-Tool, `content_checks.js` in der Entwicklerseite) |
-| `file_content.py` | Dateiinhalt für Upload-Tool und Entwicklerseite: `mp3_duration_ms` (Länge mit `mutagen`, gerundet auf ms; nicht lesbar oder Länge ≤ 0 → `InvalidFileContent`, auch bei den Fehlern, die `mutagen` bei kaputten Dateien außerhalb von `MutagenError` wirft), `is_pdf_start` (`%PDF` am Anfang), `has_pdf_end` (`%%EOF` in den letzten 1024 Bytes). Braucht `mutagen` in beiden `requirements.txt` |
+| `file_content.py` | Dateiinhalt für Upload-Tool und Entwicklerseite: `read_mp3_duration_milliseconds` (Länge mit `mutagen`, gerundet auf ms; nicht lesbar oder Länge ≤ 0 → `InvalidFileContent`, auch bei den Fehlern, die `mutagen` bei kaputten Dateien außerhalb von `MutagenError` wirft), `is_pdf_start` (`%PDF` am Anfang), `has_pdf_end` (`%%EOF` in den letzten 1024 Bytes). Braucht `mutagen` in beiden `requirements.txt` |
 | `web.py` | `create_app()`: FastAPI ohne `/docs`, alle Fehler-Handler, `require_own_origin`, `POST /api/login`, `POST /api/logout`, `GET /api/session` |
-| `sessions.py` | Login, Sessions, Login-Sperre, Token-Erneuerung (`fresh_client`). Liest `config.settings` des jeweiligen Tools |
+| `sessions.py` | Login, Sessions, Login-Sperre, Token-Erneuerung (`get_fresh_client`). Liest `config.settings` des jeweiligen Tools |
 | `errors.py` | `ApiError`: Fehler mit festem Code für den Browser |
 | `queries.py` | `select_all`: alle Zeilen einer Tabelle seitenweise |
-| `storage.py` | Zugriff auf R2 über den Storage-Worker (`STORAGE_URL`) mit dem Token der Session: `upload_file` (mit SHA-256), `download_file`, `stream_file` (liest gestückelt, nie ganz im Speicher; Aufrufer schließen ihn mit `contextlib.aclosing`), `list_files`, `all_files` (beide Buckets), `delete_files`. Worker-Antwort `401` → `unauthorized`, `403` → `forbidden`, sonst `storage_failed` (bei `404` als `StoredFileMissing`, nach außen gleich). Hoch- und Herunterladen warten höchstens 300 s, alles andere 30 s, jeweils pro Verbindungsaufbau und Lesevorgang |
-| `checksums.py` | `backfill_sha256`: Prüfsumme einer Datei nachtragen, `missing_sha256`, Bucket je Tabelle |
-| `files.py` | `remove_unused_files`: Dateiliste aus R2, `unused_files(files)` wählt die unbenutzten, der Worker löscht sie und prüft dabei selbst noch einmal. Auch als Hintergrund-Variante, die nur loggt |
+| `storage.py` | Zugriff auf R2 über den Storage-Worker (`STORAGE_URL`) mit dem Token der Session: `upload_file` (mit SHA-256), `download_file`, `stream_file` (liest gestückelt, nie ganz im Speicher; Aufrufer schließen ihn mit `contextlib.aclosing`), `list_files`, `list_all_files` (beide Buckets), `delete_files`. Worker-Antwort `401` → `unauthorized`, `403` → `forbidden`, sonst `storage_failed` (bei `404` als `StoredFileMissing`, nach außen gleich). Hoch- und Herunterladen warten höchstens 300 s, alles andere 30 s, jeweils pro Verbindungsaufbau und Lesevorgang |
+| `sha256_backfill.py` | `backfill_sha256`: Prüfsumme einer Datei nachtragen, `filter_missing_sha256`, Bucket je Tabelle |
+| `file_cleanup.py` | `remove_unused_files`: Dateiliste aus R2, `unused_files(files)` wählt die unbenutzten, der Worker löscht sie und prüft dabei selbst noch einmal. Auch als Hintergrund-Variante, die nur loggt |
 
 ### Konfiguration
 
@@ -574,7 +575,7 @@ Zu manchen Meldungen schlägt die Prüfung einen korrigierten Dateinamen vor, nu
 
 #### Tests
 
-`upload/website/tests/` hält das Verhalten von `check.js` fest: Meldungen mit Code, Schwere, Pfad, Zeile und Text sowie das Ergebnis für einen sauberen Ordner. Die reinen Funktionen aus `shared/content_rules.js` testet `content_rules.test.js` zusätzlich direkt. Die Eingaben sind nachgebaut (Dateien, Nachschlagedaten, `inspect` mit festen MP3-Längen, PDF-Ergebnissen und TXT-Inhalten). Der Ordner liegt bewusst außerhalb von `static/`, damit er nicht im nginx-Image landet. Braucht nur Node, keine Pakete. Im Repo-Ordner:
+`upload/website/tests/` hält das Verhalten von `check.js` fest: Meldungen mit Code, Schwere, Pfad, Zeile und Text sowie das Ergebnis für einen sauberen Ordner. Die reinen Funktionen aus `shared/content_rules.js` testet `content_rules.test.js` zusätzlich direkt. Die Eingaben sind nachgebaut (Dateien, Nachschlagedaten, `inspector` mit festen MP3-Längen, PDF-Ergebnissen und TXT-Inhalten). Der Ordner liegt bewusst außerhalb von `static/`, damit er nicht im nginx-Image landet. Braucht nur Node, keine Pakete. Im Repo-Ordner:
 
 ```bash
 node --test upload/website/tests/
@@ -770,7 +771,7 @@ Alle Punkte des [Upload-Tools](#sicherheit) gelten hier genauso: feste Fehlercod
 - **CSP:** `default-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`. Kein `media-src`.
 - **Markdown** (README, Karten) geht nur über DOMPurify ins DOM. `style`, `form`, `input` und `button` sind zusätzlich verboten. Links öffnen in einem neuen Tab mit `rel="noopener noreferrer"`. Bilder bleiben nur als `data:image/…`, alle anderen werden durch ihren Alt-Text ersetzt, damit keine fremden Server angefragt werden. Alles andere setzt die Website nur als Text ein.
 - **GitHub-Token** nur im Header an api.github.com, nie im Log oder in Fehlermeldungen.
-- **Bucket:** Unbenutzte Dateien löscht nur der Knopf in „Unbenutzte Dateien“, über den Storage-Worker, der vor dem Löschen selbst `unused_files(files)` fragt. Alle Prüf- und Übersichtsfunktionen bekommen die Dateiliste aus R2 (`all_files` in `shared/storage.py`) und lesen nur.
+- **Bucket:** Unbenutzte Dateien löscht nur der Knopf in „Unbenutzte Dateien“, über den Storage-Worker, der vor dem Löschen selbst `unused_files(files)` fragt. Alle Prüf- und Übersichtsfunktionen bekommen die Dateiliste aus R2 (`list_all_files` in `shared/storage.py`) und lesen nur.
 
 ### Board (SQLite)
 
@@ -819,7 +820,7 @@ Titel und Text dürfen keine Steuerzeichen enthalten außer Tab, Zeilenumbruch u
 
 | Spalte | Typ | Regeln |
 |---|---|---|
-| `key` | text | Primärschlüssel, 64 Hex-Zeichen: SHA-256 von `JSON.stringify([kind, check, subject, detail])`, berechnet im Browser (`findingKey` in `content_checks.js`). Ändert sich der Fund, ändert sich der Schlüssel und der Fund ist wieder sichtbar |
+| `key` | text | Primärschlüssel, 64 Hex-Zeichen: SHA-256 von `JSON.stringify([kind, check, subject, detail])`, berechnet im Browser (`computeFindingKey` in `content_checks.js`). Ändert sich der Fund, ändert sich der Schlüssel und der Fund ist wieder sichtbar |
 | `check_name` | text | Prüfung des Fundes, 1–64 Zeichen. Nur zur Info |
 | `hidden_at` | text (ISO-8601 UTC) | |
 
@@ -875,7 +876,7 @@ Für alle gilt die Tabelle unter [Upload-Tool → Endpunkte](#endpunkte) (`401`,
 | `GET` | `/api/ci` | `{ configured, runs: [{ id, status, conclusion, branch, commit (voller Hash), title, event, started_at, updated_at, url }], latest_jobs: [{ name, status, conclusion, steps }] }`, 120 s Cache | `502 github_failed` |
 | `GET` | `/api/latency` | `{ interval_seconds: 60, samples: [{ at, ms, ok }], storage_samples: [{ at, ms, ok }] }` (`samples` Supabase, `storage_samples` Speicher), verlängert die Session nicht | |
 
-`files` ist bei `/api/integrity`, `/api/files` und `/api/storage` die Dateiliste aus R2, die Container 2 vor jeder Abfrage über den Storage-Worker holt (`all_files`, wartet höchstens 30 s auf Verbindung und jeden Lesevorgang). Ist der Worker nicht erreichbar, antworten sie mit `502 storage_failed`, lehnt er das Token ab mit `401 unauthorized`, ist der Account kein Admin mit `403 forbidden`.
+`files` ist bei `/api/integrity`, `/api/files` und `/api/storage` die Dateiliste aus R2, die Container 2 vor jeder Abfrage über den Storage-Worker holt (`list_all_files`, wartet höchstens 30 s auf Verbindung und jeden Lesevorgang). Ist der Worker nicht erreichbar, antworten sie mit `502 storage_failed`, lehnt er das Token ab mit `401 unauthorized`, ist der Account kein Admin mit `403 forbidden`.
 
 **Prüfsummen nachtragen** (`backfill_missing_sha256`, aus dem Upload-Tool umgezogen): alle Zeilen in `count_in`, `playback` und `sheet_music` mit Datei, aber ohne Prüfsumme. Datei für Datei herunterladen, hashen, über `set_file_sha256` eintragen. Es läuft immer nur ein Durchgang. Fehlt eine Datei im Bucket, wird sie übersprungen und beim nächsten Durchgang wieder versucht. Endet mit der Session. Im Log steht am Ende „Prüfsummen nachgetragen: N, fehlgeschlagen: M“.
 
@@ -971,7 +972,7 @@ Navigation über den Hash (`#overview` als Start, `#board`, `#repo`, `#database`
   - **Speicher** je Bucket mit den 20 größten Dateien, **Wartende Freigaben**, **Cron-Läufe** (rechts neben den drei anderen, so viele Läufe wie in die Höhe passen, ältere aufklappbar; Meldung nur bei Fehlschlag).
 - **Nachrichten:** Verlauf aus `notification_feed()`, ein Panel pro Tag, eine Zeile pro Nachricht, mit Suche und Zustellstatus aus `status_code`.
 - **Server:** je ein Abschnitt für Supabase und Speicher mit aktueller Messung, Median, P95, Fehlmessungen (24 h), Verlauf als Linie mit roten Ausfällen, Ausfälle als Zeiträume, Tabelle pro Stunde. Aktualisiert sich jede Minute, solange der Tab sichtbar ist.
-- **Layout:** Alle Bereiche nutzen die volle Breite mit gleichem Rand und einem Abstand (`--gap`) zwischen allen Panels. Panels einer Zeile sind gleich hoch; Paare (`pair()`) stehen unter 1200 px untereinander. Die Übersicht passt ab 1200 × 600 px ohne Scrollen auf den Bildschirm. Fehlertexte (`errorMessage`) und Zeitangaben (`describeTime`) kommen zentral aus `app.js`. Neu-laden-Knöpfe gibt es nicht, die Seite neu zu laden reicht.
+- **Layout:** Alle Bereiche nutzen die volle Breite mit gleichem Rand und einem Abstand (`--gap`) zwischen allen Panels. Panels einer Zeile sind gleich hoch; Paare (`pair()`) stehen unter 1200 px untereinander. Die Übersicht passt ab 1200 × 600 px ohne Scrollen auf den Bildschirm. Fehlertexte (`describeError`) und Zeitangaben (`describeTime`) kommen zentral aus `app.js`. Neu-laden-Knöpfe gibt es nicht, die Seite neu zu laden reicht.
 
 ### Tests
 

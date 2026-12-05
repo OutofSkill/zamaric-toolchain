@@ -1,69 +1,111 @@
 """POST /api/upload und POST /api/update: Song prüfen, Dateien in die Buckets laden, Zeilen eintragen.
 
-Das Aufräumen im Bucket danach liegt in shared/files.py.
+Das Aufräumen im Bucket danach liegt in shared/file_cleanup.py.
 
 Neue Songs trägt import_song ein, Änderungen an bestehenden update_song. Die
 Schritte entsprechen dem Ablauf in der README (Upload-Tool → POST /api/upload).
 """
 
+# Standardbibliothek
 import hashlib
 import logging
 import os
 import uuid
 
-import httpx
+# Pakete
 from fastapi import Request
+import httpx
 from pydantic import BaseModel, TypeAdapter, ValidationError
-
-# request.form() liefert Starlettes UploadFile, nicht die Unterklasse von FastAPI
-from starlette.datastructures import UploadFile
+from starlette.datastructures import UploadFile  # request.form() liefert Starlettes UploadFile, nicht die Unterklasse von FastAPI
 from starlette.exceptions import HTTPException
 from supabase import PostgrestAPIError
 
+# Eigene Dateien
 from errors import ApiError
-from file_content import PDF_END_WINDOW_BYTES, PDF_START, InvalidFileContent, has_pdf_end, is_pdf_start, mp3_duration_ms
-from manifest import Manifest, UpdateManifest
-from sessions import Session, fresh_client
+from file_content import PDF_END_WINDOW_BYTES, PDF_START, InvalidFileContent, has_pdf_end, is_pdf_start, read_mp3_duration_milliseconds
+from manifest import UpdateManifest, UploadManifest
+from sessions import Session, get_fresh_client
 from storage import AUDIO_BUCKET, SHEET_MUSIC_BUCKET, upload_file
 
-logger = logging.getLogger("upload")
+logger = logging.getLogger("upload")  # Logger der Upload-API
 
 # Obergrenzen, siehe README → Sicherheit. Die Grenze für die ganze Anfrage
 # (500 MB) setzt nginx in Container 1, bevor die Anfrage hier ankommt.
-MAX_FILES = 300
-MAX_FILE_BYTES = 50 * 1024 * 1024
-# Für die Textfelder manifest und paths
-MAX_FIELD_BYTES = 1024 * 1024
+MAXIMUM_FILES = 300  # Höchstzahl der Dateien pro Anfrage
+MAXIMUM_FILE_BYTES = 50 * 1024 * 1024  # Höchstgröße einer Datei (50 MB)
+MAXIMUM_FIELD_BYTES = 1024 * 1024  # Höchstgröße der Textfelder manifest und paths
 
-# Fehler von import_song und update_song (raise exception '<code>') → Antwort an den Browser
-DATABASE_ERRORS = {
+STATUS_BY_DATABASE_ERROR = {  # HTTP-Status je Fehler von import_song und update_song (raise exception '<code>')
     "song_exists": 409,
     "invalid_manifest": 422,
     "forbidden": 403,
 }
 
-path_list = TypeAdapter(list[str])
+PATH_LIST_ADAPTER = TypeAdapter(list[str])  # Prüfer für das Textfeld paths
 
+
+# Neuer Song
 
 async def upload_song(request: Request, session: Session) -> None:
-    """Neuer Song. Schritt 1 (Session prüfen) hat FastAPI schon über current_session erledigt."""
-    await receive(request, Manifest, lambda manifest, files: import_files(session, manifest, files))
+    """Nimmt einen neuen Song entgegen
+    Schritt 1 (Session prüfen) hat FastAPI schon über require_session_and_extend erledigt"""
+    await receive_form(request, UploadManifest, lambda manifest, files_by_path: import_files(session, manifest, files_by_path))
 
+
+async def import_files(session: Session, manifest: UploadManifest, files_by_path: dict[str, UploadFile]) -> None:
+    duration_by_path = measure_files(manifest, files_by_path)
+    sha256_by_path = {path: compute_sha256(file) for path, file in files_by_path.items()}
+    stored_name_by_path = await store_files(session, manifest, files_by_path, sha256_by_path)
+
+    # Schritt 7: alle Zeilen in einer Transaktion eintragen
+    payload = {
+        "category_id": manifest.category_id,
+        "song_name": manifest.song_name,
+        "release_at": manifest.release_at.isoformat() if manifest.release_at else None,
+        "publisher_name": manifest.publisher_name,
+        "publisher_url": manifest.publisher_url,
+        **build_file_entries(manifest, stored_name_by_path, duration_by_path, sha256_by_path),
+    }
+    song_id = await call_database(session, "import_song", payload)
+    logger.info("Song %r hochgeladen (ID %s, %d Dateien)", manifest.song_name, song_id, len(stored_name_by_path))
+
+
+# Änderung
 
 async def update_song(request: Request, session: Session) -> str:
-    """Änderung an einem bestehenden Song. Gibt den Zeitpunkt zurück, ab dem sie sichtbar ist."""
-    return await receive(request, UpdateManifest, lambda manifest, files: update_files(session, manifest, files))
+    """Nimmt eine Änderung an einem bestehenden Song entgegen
+    Gibt den Zeitpunkt zurück, ab dem sie in der App sichtbar ist"""
+    return await receive_form(request, UpdateManifest, lambda manifest, files_by_path: update_files(session, manifest, files_by_path))
 
 
-async def receive(request: Request, model: type[BaseModel], handle):
+async def update_files(session: Session, manifest: UpdateManifest, files_by_path: dict[str, UploadFile]) -> str:
+    duration_by_path = measure_files(manifest, files_by_path)
+    sha256_by_path = {path: compute_sha256(file) for path, file in files_by_path.items()}
+    stored_name_by_path = await store_files(session, manifest, files_by_path, sha256_by_path)
+
+    payload = {
+        "song_id": manifest.song_id,
+        "release_at": manifest.release_at.isoformat() if manifest.release_at else None,
+        "publisher_name": manifest.publisher_name,
+        "publisher_url": manifest.publisher_url,
+        **build_file_entries(manifest, stored_name_by_path, duration_by_path, sha256_by_path),
+    }
+    release_at = await call_database(session, "update_song", payload)
+    logger.info("Song ID %s geändert (%d Dateien, sichtbar ab %s)", manifest.song_id, len(stored_name_by_path), release_at)
+    return release_at
+
+
+# Gemeinsam
+
+async def receive_form(request: Request, manifest_model: type[BaseModel], on_form_read):
     try:
-        form_context = request.form(max_files=MAX_FILES, max_fields=10, max_part_size=MAX_FIELD_BYTES)
+        form_context = request.form(max_files=MAXIMUM_FILES, max_fields=10, max_part_size=MAXIMUM_FIELD_BYTES)
         async with form_context as form:
-            manifest, files_by_path = read_form(form, model)
+            manifest, files_by_path = read_form(form, manifest_model)
             try:
-                return await handle(manifest, files_by_path)
+                return await on_form_read(manifest, files_by_path)
             except ApiError as error:
-                error.song = getattr(manifest, "song_name", None) or f"ID {manifest.song_id}"
+                error.song_label = getattr(manifest, "song_name", None) or f"ID {manifest.song_id}"
                 raise
     except HTTPException as error:
         # Starlette meldet Verstöße gegen die Grenzen von request.form() als
@@ -74,7 +116,7 @@ async def receive(request: Request, model: type[BaseModel], handle):
         raise ApiError(422, "invalid_manifest", str(error.detail)) from None
 
 
-def read_form(form, model: type[BaseModel]) -> tuple[BaseModel, dict[str, UploadFile]]:
+def read_form(form, manifest_model: type[BaseModel]) -> tuple[BaseModel, dict[str, UploadFile]]:
     """Schritte 2 und 3: Manifest prüfen und jeder Datei ihren Pfad zuordnen."""
     manifest_text = form.get("manifest")
     paths_text = form.get("paths")
@@ -85,8 +127,8 @@ def read_form(form, model: type[BaseModel]) -> tuple[BaseModel, dict[str, Upload
         raise ApiError(422, "invalid_manifest", "Feld files enthält Text statt einer Datei")
 
     try:
-        manifest = model.model_validate_json(manifest_text)
-        paths = path_list.validate_json(paths_text)
+        manifest = manifest_model.model_validate_json(manifest_text)
+        paths = PATH_LIST_ADAPTER.validate_json(paths_text)
     except ValidationError as error:
         raise ApiError(422, "invalid_manifest", str(error)) from None
 
@@ -96,79 +138,46 @@ def read_form(form, model: type[BaseModel]) -> tuple[BaseModel, dict[str, Upload
         raise ApiError(422, "invalid_manifest", f"{len(paths)} Pfade, aber {len(files)} Dateien")
     if len(set(paths)) != len(paths):
         raise ApiError(422, "unexpected_file", "Pfad in paths doppelt")
-    expected = set(manifest.all_paths())
-    missing = expected - set(paths)
-    unexpected = set(paths) - expected
-    if missing:
-        raise ApiError(422, "missing_file", f"fehlt: {sorted(missing)[0]!r}")
-    if unexpected:
-        raise ApiError(422, "unexpected_file", f"nicht im Manifest: {sorted(unexpected)[0]!r}")
+    expected_paths = set(manifest.list_all_paths())
+    missing_paths = expected_paths - set(paths)
+    unexpected_paths = set(paths) - expected_paths
+    if missing_paths:
+        raise ApiError(422, "missing_file", f"fehlt: {sorted(missing_paths)[0]!r}")
+    if unexpected_paths:
+        raise ApiError(422, "unexpected_file", f"nicht im Manifest: {sorted(unexpected_paths)[0]!r}")
 
     files_by_path = dict(zip(paths, files))
     for path, file in files_by_path.items():
-        if (file.size or 0) > MAX_FILE_BYTES:
+        if (file.size or 0) > MAXIMUM_FILE_BYTES:
             raise ApiError(413, "too_large", f"{path!r} ist größer als 50 MB")
     return manifest, files_by_path
 
 
-async def import_files(session: Session, manifest: Manifest, files_by_path: dict[str, UploadFile]) -> None:
-    durations = measure_files(manifest, files_by_path)
-    hashes = {path: file_sha256(file) for path, file in files_by_path.items()}
-    stored_names = await store_files(session, manifest, files_by_path, hashes)
-
-    # Schritt 7: alle Zeilen in einer Transaktion eintragen
-    payload = {
-        "category_id": manifest.category_id,
-        "song_name": manifest.song_name,
-        "release_at": manifest.release_at.isoformat() if manifest.release_at else None,
-        "publisher_name": manifest.publisher_name,
-        "publisher_url": manifest.publisher_url,
-        **file_entries(manifest, stored_names, durations, hashes),
-    }
-    song_id = await call_database(session, "import_song", payload)
-    logger.info("Song %r hochgeladen (ID %s, %d Dateien)", manifest.song_name, song_id, len(stored_names))
-
-
-async def update_files(session: Session, manifest: UpdateManifest, files_by_path: dict[str, UploadFile]) -> str:
-    durations = measure_files(manifest, files_by_path)
-    hashes = {path: file_sha256(file) for path, file in files_by_path.items()}
-    stored_names = await store_files(session, manifest, files_by_path, hashes)
-
-    payload = {
-        "song_id": manifest.song_id,
-        "release_at": manifest.release_at.isoformat() if manifest.release_at else None,
-        "publisher_name": manifest.publisher_name,
-        "publisher_url": manifest.publisher_url,
-        **file_entries(manifest, stored_names, durations, hashes),
-    }
-    release_at = await call_database(session, "update_song", payload)
-    logger.info("Song ID %s geändert (%d Dateien, sichtbar ab %s)", manifest.song_id, len(stored_names), release_at)
-    return release_at
-
-
-def measure_files(manifest: Manifest | UpdateManifest, files_by_path: dict[str, UploadFile]) -> dict[str, int]:
+def measure_files(manifest: UploadManifest | UpdateManifest, files_by_path: dict[str, UploadFile]) -> dict[str, int]:
     """Schritte 4 und 5: erst alles prüfen und messen, dann hochladen. So
     hinterlässt eine kaputte Datei keine schon hochgeladenen Dateien im Bucket."""
-    durations = {}
+    duration_by_path = {}
     for count_in in manifest.count_ins:
-        durations[count_in.path] = measure_mp3(count_in.path, files_by_path[count_in.path])
+        duration_by_path[count_in.path] = measure_mp3_duration(count_in.path, files_by_path[count_in.path])
     for playback in manifest.playbacks:
         # Ohne path bleibt die MP3, die Buchstaben prüft dann update_song gegen ihre Länge
         if playback.path is None:
             continue
-        durations[playback.path] = measure_mp3(playback.path, files_by_path[playback.path])
-        for letter in playback.letters:
-            if letter.position_ms > durations[playback.path]:
-                raise ApiError(422, "invalid_manifest", f"Buchstabe {letter.name!r} hinter dem Ende von {playback.path!r}")
-    for sheet in manifest.sheet_music:
-        check_pdf(sheet.path, files_by_path[sheet.path])
-    return durations
+        duration_by_path[playback.path] = measure_mp3_duration(playback.path, files_by_path[playback.path])
+        for rehearsal_mark in playback.letters:
+            if rehearsal_mark.position_ms > duration_by_path[playback.path]:
+                raise ApiError(
+                    422, "invalid_manifest", f"Buchstabe {rehearsal_mark.name!r} hinter dem Ende von {playback.path!r}"
+                )
+    for sheet_music in manifest.sheet_music:
+        check_pdf(sheet_music.path, files_by_path[sheet_music.path])
+    return duration_by_path
 
 
-def measure_mp3(path: str, file: UploadFile) -> int:
+def measure_mp3_duration(path: str, file: UploadFile) -> int:
     """Liest die MP3 mit mutagen und gibt ihre Länge in Millisekunden zurück."""
     try:
-        return mp3_duration_ms(file.file)
+        return read_mp3_duration_milliseconds(file.file)
     except InvalidFileContent as error:
         raise ApiError(422, "invalid_file_content", f"{path!r} {error}") from None
     finally:
@@ -176,59 +185,66 @@ def measure_mp3(path: str, file: UploadFile) -> int:
 
 
 def check_pdf(path: str, file: UploadFile) -> None:
-    start = file.file.read(len(PDF_START))
+    start_bytes = file.file.read(len(PDF_START))
     file.file.seek(0, os.SEEK_END)
     file.file.seek(max(0, file.file.tell() - PDF_END_WINDOW_BYTES))
-    tail = file.file.read()
+    end_bytes = file.file.read()
     file.file.seek(0)
-    if not is_pdf_start(start):
+    if not is_pdf_start(start_bytes):
         raise ApiError(422, "invalid_file_content", f"{path!r} beginnt nicht mit %PDF")
-    if not has_pdf_end(tail):
+    if not has_pdf_end(end_bytes):
         raise ApiError(422, "invalid_file_content", f"{path!r} endet nicht mit %%EOF")
 
 
-def file_sha256(file: UploadFile) -> str:
+def compute_sha256(file: UploadFile) -> str:
     """Prüfsumme der Datei. Container 2 rechnet sie selbst, statt der Website zu glauben."""
-    digest = hashlib.sha256()
+    hasher = hashlib.sha256()
     for chunk in iter(lambda: file.file.read(1024 * 1024), b""):
-        digest.update(chunk)
+        hasher.update(chunk)
     file.file.seek(0)
-    return digest.hexdigest()
+    return hasher.hexdigest()
 
 
 async def store_files(
-    session: Session, manifest: Manifest | UpdateManifest, files_by_path: dict[str, UploadFile], hashes: dict[str, str]
+    session: Session,
+    manifest: UploadManifest | UpdateManifest,
+    files_by_path: dict[str, UploadFile],
+    sha256_by_path: dict[str, str],
 ) -> dict[str, str]:
     """Schritt 6: Dateien hochladen. Im Bucket heißen sie nur <uuid>.mp3 bzw.
     <uuid>.pdf, der Pfad aus dem Ordner des Partners taucht dort nicht auf."""
-    stored_names = {}
+    stored_name_by_path = {}
     for count_in in manifest.count_ins:
-        stored_names[count_in.path] = await store_file(session, AUDIO_BUCKET, files_by_path[count_in.path], hashes[count_in.path])
+        stored_name_by_path[count_in.path] = await store_file(
+            session, AUDIO_BUCKET, files_by_path[count_in.path], sha256_by_path[count_in.path]
+        )
     for playback in manifest.playbacks:
         if playback.path is not None:
-            stored_names[playback.path] = await store_file(
-                session, AUDIO_BUCKET, files_by_path[playback.path], hashes[playback.path]
+            stored_name_by_path[playback.path] = await store_file(
+                session, AUDIO_BUCKET, files_by_path[playback.path], sha256_by_path[playback.path]
             )
-    for sheet in manifest.sheet_music:
-        stored_names[sheet.path] = await store_file(session, SHEET_MUSIC_BUCKET, files_by_path[sheet.path], hashes[sheet.path])
-    return stored_names
+    for sheet_music in manifest.sheet_music:
+        stored_name_by_path[sheet_music.path] = await store_file(
+            session, SHEET_MUSIC_BUCKET, files_by_path[sheet_music.path], sha256_by_path[sheet_music.path]
+        )
+    return stored_name_by_path
 
 
 async def store_file(session: Session, bucket: str, file: UploadFile, sha256: str) -> str:
     """Lädt eine Datei unter einem zufälligen Namen hoch und gibt den Namen zurück."""
-    name = f"{uuid.uuid4()}.mp3" if bucket == AUDIO_BUCKET else f"{uuid.uuid4()}.pdf"
+    stored_name = f"{uuid.uuid4()}.mp3" if bucket == AUDIO_BUCKET else f"{uuid.uuid4()}.pdf"
 
     # Den Content-Type setzt der Storage-Worker selbst, nie den aus der Anfrage
-    client = await fresh_client(session)
-    await upload_file(client, bucket, name, await file.read(), sha256)
-    return name
+    client = await get_fresh_client(session)
+    await upload_file(client, bucket, stored_name, await file.read(), sha256)
+    return stored_name
 
 
-def file_entries(
-    manifest: Manifest | UpdateManifest,
-    stored_names: dict[str, str],
-    durations: dict[str, int],
-    hashes: dict[str, str],
+def build_file_entries(
+    manifest: UploadManifest | UpdateManifest,
+    stored_name_by_path: dict[str, str],
+    duration_by_path: dict[str, int],
+    sha256_by_path: dict[str, str],
 ) -> dict:
     """Einzähler, Playbacks und Noten für die DB: Pfade durch die Namen im Bucket
     ersetzt, Längen gemessen, Prüfsummen gerechnet. Ein Playback ohne path
@@ -236,47 +252,47 @@ def file_entries(
     return {
         "count_ins": [
             {
-                "path": stored_names[count_in.path],
+                "path": stored_name_by_path[count_in.path],
                 "name": count_in.name,
-                "duration_ms": durations[count_in.path],
-                "sha256": hashes[count_in.path],
+                "duration_ms": duration_by_path[count_in.path],
+                "sha256": sha256_by_path[count_in.path],
             }
             for count_in in manifest.count_ins
         ],
         "playbacks": [
             {
-                "path": stored_names[playback.path] if playback.path else None,
+                "path": stored_name_by_path[playback.path] if playback.path else None,
                 "type": playback.type,
-                "duration_ms": durations[playback.path] if playback.path else None,
-                "sha256": hashes[playback.path] if playback.path else None,
+                "duration_ms": duration_by_path[playback.path] if playback.path else None,
+                "sha256": sha256_by_path[playback.path] if playback.path else None,
                 "instrument_mode": playback.instrument_mode,
                 "instrument_ids": playback.instrument_ids,
-                "letters": [letter.model_dump() for letter in playback.letters],
+                "letters": [rehearsal_mark.model_dump() for rehearsal_mark in playback.letters],
             }
             for playback in manifest.playbacks
         ],
         "sheet_music": [
             {
-                "path": stored_names[sheet.path],
-                "part_id": sheet.part_id,
-                "level_id": sheet.level_id,
-                "sha256": hashes[sheet.path],
+                "path": stored_name_by_path[sheet_music.path],
+                "part_id": sheet_music.part_id,
+                "level_id": sheet_music.level_id,
+                "sha256": sha256_by_path[sheet_music.path],
             }
-            for sheet in manifest.sheet_music
+            for sheet_music in manifest.sheet_music
         ],
     }
 
 
-async def call_database(session: Session, function: str, payload: dict):
-    client = await fresh_client(session)
+async def call_database(session: Session, function_name: str, payload: dict):
+    client = await get_fresh_client(session)
     try:
-        response = await client.rpc(function, {"payload": payload}).execute()
+        response = await client.rpc(function_name, {"payload": payload}).execute()
     except PostgrestAPIError as error:
-        status = DATABASE_ERRORS.get(error.message)
+        http_status = STATUS_BY_DATABASE_ERROR.get(error.message)
         detail = f"{error.message}: {error.details}"
-        if status is None:
+        if http_status is None:
             raise ApiError(502, "database_failed", detail) from None
-        raise ApiError(status, error.message, detail) from None
+        raise ApiError(http_status, error.message, detail) from None
     except httpx.HTTPError as error:
         raise ApiError(502, "database_failed", str(error)) from None
     return response.data

@@ -1,28 +1,24 @@
+// Eigene Dateien
 import {
-  bestMatch,
-  countInTempoFindings,
-  createTypeRules,
-  defaultType,
-  duplicateLetterIndexes,
-  firstLetterFinding,
+  checkCountInTempo,
+  checkFirstRehearsalMarkAtStart,
+  compareVariants,
+  createVariantRules,
+  defaultVariant,
+  findBestMatch,
+  findDuplicateRehearsalMarkIndexes,
   fold,
   formatMinutes,
   jumpMarks,
-  variantFindings,
 } from "./content_rules.js";
 
-const maximumFileBytes = 50 * 1024 * 1024;
-const suggestionCutoff = 0.6;
-const levelSuggestionCutoff = 0.75;
-const defaultLevelName = "normal";
-const invisibleCharacters = /[\p{Cf}\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/gu;
+const maximumFileBytes = 50 * 1024 * 1024; // Größte erlaubte Datei in Bytes
+const suggestionCutoff = 0.6; // Mindestähnlichkeit für Vorschläge zu Stimmen und Varianten
+const levelSuggestionCutoff = 0.75; // Mindestähnlichkeit für Vorschläge zu Leveln
+const defaultLevelName = "normal"; // Level für Noten ohne Level im Namen
+const invisibleCharacters = /[\p{Cf}\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/gu; // Unsichtbare Format- und Steuerzeichen außer Tab und Zeilenumbrüchen
 
-export function hasInvisible(text) {
-  invisibleCharacters.lastIndex = 0;
-  return invisibleCharacters.test(text);
-}
-
-export const warningOrder = [
+export const warningOrder = [ // Reihenfolge der Warnungen in der Anzeige
   "letters_differ_between_variants",
   "letter_time_differs_between_variants",
   "count_in_tempo_mismatch",
@@ -33,171 +29,57 @@ export const warningOrder = [
   "first_letter_not_at_start",
 ];
 
-export const groupableWarnings = new Set([
+export const groupableWarnings = new Set([ // Warnungen, die sich zu einer Karte bündeln lassen
   "missing_separator",
   "unknown_type_instrument",
   "first_letter_not_at_start",
 ]);
 
-function isValidLetter(name) {
-  return /^[A-Z]$/.test(name) || /^\d+$/.test(name) || jumpMarks.has(name) || name === "Coda";
-}
-
-export function isIgnoredName(name) {
-  return name === ".DS_Store" || name.startsWith("._");
-}
-
-export function instrumentLabel(instrument) {
-  return instrument.transposition
-    ? `${instrument.name} in ${instrument.transposition}`
-    : instrument.name;
-}
-
-export function formatPosition(milliseconds) {
-  const totalSeconds = Math.floor(milliseconds / 1000);
-  const minutes = Math.floor(totalSeconds / 60);
-  const seconds = totalSeconds % 60;
-  const rest = milliseconds % 1000;
-  return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}.${String(rest).padStart(3, "0")}`;
-}
-
-function splitPath(path) {
-  const parts = path.split("/");
-  const name = parts.pop();
-  const dot = name.lastIndexOf(".");
-  return {
-    directory: parts,
-    stem: dot > 0 ? name.slice(0, dot) : name,
-    extension: dot > 0 ? name.slice(dot) : "",
-  };
-}
-
-function joinPath(directory, stem, extension) {
-  return [...directory, stem + extension].join("/");
-}
-
-function hasExtension(path, extension) {
-  return splitPath(path).extension.toLowerCase() === extension;
-}
-
-function resolvePart(text, parts) {
-  const withTransposition = /^(.+) in (\S+)$/.exec(text);
-  if (withTransposition) {
-    const found = parts.filter(
-      (part) =>
-        fold(part.name) === fold(withTransposition[1]) &&
-        fold(part.transposition) === fold(withTransposition[2]),
-    );
-    if (found.length === 1) return { part: found[0] };
-  }
-  const byName = parts.filter((part) => fold(part.name) === fold(text));
-  if (byName.length === 1) return { part: byName[0] };
-  if (byName.length > 1) return { ambiguous: true };
-  return { unknown: true };
-}
-
-function partCandidates(parts) {
-  const candidates = [];
-  for (const part of parts) {
-    candidates.push(instrumentLabel(part));
-    const sameName = parts.filter((other) => fold(other.name) === fold(part.name));
-    if (sameName.length === 1) candidates.push(part.name);
-  }
-  return candidates;
-}
-
-function parseTimestamps(text) {
-  const letters = [];
-  const problems = [];
-  const lines = text.replace(/^﻿/, "").split(/\r\n|\n|\r/);
-  lines.forEach((raw, index) => {
-    const line = index + 1;
-    if (raw.trim() === "") return;
-    if (hasInvisible(raw)) {
-      problems.push({ code: "invisible_character_text", line, text: "Unsichtbares Zeichen in der Zeile" });
-      return;
-    }
-    const parts = raw.trim().split(/\s+/);
-    if (parts.length < 3) {
-      problems.push({
-        code: "invalid_timestamp_line",
-        line,
-        text: "Zeile unvollständig (Buchstabe, Zeit, Einzähler)",
-      });
-      return;
-    }
-    const time = /^(\d{2}):(\d{2}):(\d{2})$/.exec(parts[1]);
-    if (!time) {
-      problems.push({
-        code: "invalid_timestamp_line",
-        line,
-        text: `„${parts[1]}“ ist keine Zeit (MM:SS:FF)`,
-      });
-      return;
-    }
-    const minutes = Number(time[1]);
-    const seconds = Number(time[2]);
-    const frames = Number(time[3]);
-    if (seconds > 59 || frames > 29) {
-      problems.push({
-        code: "invalid_frames",
-        line,
-        text: `„${parts[1]}“ ungültig (max. 59 s, 29 Frames)`,
-      });
-      return;
-    }
-    letters.push({
-      name: parts[0],
-      position_ms: (minutes * 60 + seconds) * 1000 + Math.round((frames / 30) * 1000),
-      count_in: parts.slice(2).join(" "),
-      line,
-    });
-  });
-  return { letters, problems };
-}
-
+// Prüfung
 export async function checkSong({
   songName,
   categoryId,
   files,
-  directories,
+  folders,
   renames,
   reference,
-  inspect,
-  updating = false,
+  inspector,
+  isUpdating = false,
 }) {
   const messages = [];
-  const add = (severity, code, path, text, extra = {}) => {
+  const addMessage = (severity, code, path, text, optionalFields = {}) => {
     messages.push({
       severity,
       code,
       path,
-      line: extra.line ?? null,
+      line: optionalFields.line ?? null,
       text,
-      suggestion: extra.suggestion ?? null,
-      suggestion_label: extra.suggestionLabel ?? null,
-      related: extra.related ?? null,
+      suggestion: optionalFields.suggestion ?? null,
+      suggestion_label: optionalFields.suggestionLabel ?? null,
+      related: optionalFields.related ?? null,
     });
   };
-  const error = (code, path, text, extra) => add("error", code, path, text, extra);
-  const warning = (code, path, text, extra) => add("warning", code, path, text, extra);
+  /** Fügt eine Meldung der Stufe „error“ hinzu, die den Upload sperrt */
+  const addError = (code, path, text, optionalFields) => addMessage("error", code, path, text, optionalFields);
+  /** Fügt eine Meldung der Stufe „warning“ hinzu, die den Upload nicht sperrt */
+  const addWarning = (code, path, text, optionalFields) => addMessage("warning", code, path, text, optionalFields);
 
   if (!reference.categories.some((category) => category.id === categoryId)) {
-    error("unknown_category", null, "Kategorie gibt es nicht");
+    addError("unknown_category", null, "Kategorie gibt es nicht");
   }
   if (
-    !updating &&
+    !isUpdating &&
     reference.songs.some(
       (song) => song.category_id === categoryId && fold(song.name.normalize("NFC")) === fold(songName),
     )
   ) {
-    error("song_exists", null, "Song gibt es in dieser Kategorie schon");
+    addError("song_exists", null, "Song gibt es in dieser Kategorie schon");
   }
-  if (hasInvisible(songName)) {
-    error("invisible_character", null, "Unsichtbares Zeichen im Namen des Song-Ordners");
+  if (hasInvisibleCharacter(songName)) {
+    addError("invisible_character", null, "Unsichtbares Zeichen im Namen des Song-Ordners");
   }
 
-  const entries = files
+  const renamedEntries = files
     .filter((entry) => !isIgnoredName(entry.path.split("/").pop()))
     .map((entry) => ({
       ...entry,
@@ -205,7 +87,7 @@ export async function checkSong({
       path: Object.hasOwn(renames, entry.path) ? renames[entry.path] : entry.path,
     }));
 
-  const sheetEntries = [];
+  const sheetMusicEntries = [];
   const playbackEntries = [];
   const timestampEntries = [];
   const countInEntries = [];
@@ -213,52 +95,52 @@ export async function checkSong({
   const reportFolder = (code, folder, text) => {
     if (reportedFolders.has(folder)) return;
     reportedFolders.add(folder);
-    error(code, folder, text);
+    addError(code, folder, text);
   };
 
-  for (const entry of entries) {
-    const parts = entry.path.split("/");
+  for (const entry of renamedEntries) {
+    const pathSegments = entry.path.split("/");
     if (entry.size > maximumFileBytes) {
-      error("file_too_large", entry.original, "Größer als 50 MB");
+      addError("file_too_large", entry.original, "Größer als 50 MB");
     }
-    if (parts.length === 1) {
-      error("unexpected_entry", entry.original, "Gehört in „Noten“ oder „Playbacks“");
+    if (pathSegments.length === 1) {
+      addError("unexpected_entry", entry.original, "Gehört in „Noten“ oder „Playbacks“");
       continue;
     }
-    const top = parts[0];
-    if (top !== "Noten" && top !== "Playbacks") {
-      reportFolder("unexpected_entry", top, "Nur „Noten“ und „Playbacks“ erlaubt");
+    const topFolder = pathSegments[0];
+    if (topFolder !== "Noten" && topFolder !== "Playbacks") {
+      reportFolder("unexpected_entry", topFolder, "Nur „Noten“ und „Playbacks“ erlaubt");
       continue;
     }
-    if (top === "Noten") {
-      if (parts.length !== 2) {
-        reportFolder("unexpected_folder", parts.slice(0, -1).join("/"), "Unterordner nicht erlaubt");
+    if (topFolder === "Noten") {
+      if (pathSegments.length !== 2) {
+        reportFolder("unexpected_folder", pathSegments.slice(0, -1).join("/"), "Unterordner nicht erlaubt");
       } else if (!hasExtension(entry.path, ".pdf")) {
-        error("wrong_file_type", entry.original, "Nur PDF erlaubt");
+        addError("wrong_file_type", entry.original, "Nur PDF erlaubt");
       } else {
-        sheetEntries.push(entry);
+        sheetMusicEntries.push(entry);
       }
       continue;
     }
-    if (parts.length === 2) {
+    if (pathSegments.length === 2) {
       if (!hasExtension(entry.path, ".mp3")) {
-        error("wrong_file_type", entry.original, "Nur MP3 erlaubt");
+        addError("wrong_file_type", entry.original, "Nur MP3 erlaubt");
       } else {
         playbackEntries.push(entry);
       }
       continue;
     }
-    if (parts.length === 3 && parts[1] === "Timestamps") {
+    if (pathSegments.length === 3 && pathSegments[1] === "Timestamps") {
       if (!hasExtension(entry.path, ".txt")) {
-        error("wrong_file_type", entry.original, "Nur TXT erlaubt");
+        addError("wrong_file_type", entry.original, "Nur TXT erlaubt");
       } else {
         timestampEntries.push(entry);
       }
       continue;
     }
-    if (parts.length === 3 && parts[1] === "Einzaehler") {
+    if (pathSegments.length === 3 && pathSegments[1] === "Einzaehler") {
       if (!hasExtension(entry.path, ".mp3")) {
-        error("wrong_file_type", entry.original, "Nur MP3 erlaubt");
+        addError("wrong_file_type", entry.original, "Nur MP3 erlaubt");
       } else {
         countInEntries.push(entry);
       }
@@ -266,66 +148,67 @@ export async function checkSong({
     }
     reportFolder(
       "unexpected_folder",
-      parts.slice(0, -1).join("/"),
+      pathSegments.slice(0, -1).join("/"),
       "Nur „Timestamps“ und „Einzaehler“ erlaubt",
     );
   }
 
-  const hasTop = (top) => entries.some((entry) => entry.path.split("/")[0] === top);
-  if (!hasTop("Noten") && !hasTop("Playbacks")) {
-    error("no_content", null, "Keine Noten und keine Playbacks");
+  /** Prüft, ob mindestens eine Datei im obersten Ordner [topFolder] liegt */
+  const hasTopFolder = (topFolder) => renamedEntries.some((entry) => entry.path.split("/")[0] === topFolder);
+  if (!hasTopFolder("Noten") && !hasTopFolder("Playbacks")) {
+    addError("no_content", null, "Keine Noten und keine Playbacks");
   }
   for (const folder of ["Noten", "Playbacks", "Playbacks/Timestamps", "Playbacks/Einzaehler"]) {
-    if (!directories?.has(folder)) continue;
-    const prefix = `${folder}/`;
-    if (!entries.some((entry) => entry.path.startsWith(prefix))) {
-      error("empty_folder", folder, "Ordner ist leer");
+    if (!folders?.has(folder)) continue;
+    const folderPrefix = `${folder}/`;
+    if (!renamedEntries.some((entry) => entry.path.startsWith(folderPrefix))) {
+      addError("empty_folder", folder, "Ordner ist leer");
     }
   }
 
   const cleanStem = (entry) => {
-    const { directory, stem, extension } = splitPath(entry.path);
-    const visible = stem.replace(invisibleCharacters, "");
-    const cleaned = visible.replace(/\s+/g, " ").trim();
-    if (visible !== stem) {
-      error("invisible_character", entry.original, "Unsichtbares Zeichen im Namen", {
-        suggestion: joinPath(directory, cleaned, extension),
+    const { folderSegments, stem, extension } = splitPath(entry.path);
+    const visibleStem = stem.replace(invisibleCharacters, "");
+    const cleanedStem = visibleStem.replace(/\s+/g, " ").trim();
+    if (visibleStem !== stem) {
+      addError("invisible_character", entry.original, "Unsichtbares Zeichen im Namen", {
+        suggestion: joinPath(folderSegments, cleanedStem, extension),
         suggestionLabel: "Zeichen entfernen",
       });
-    } else if (cleaned !== stem) {
-      error("whitespace_issue", entry.original, "Überflüssige Leerzeichen", {
-        suggestion: joinPath(directory, cleaned, extension),
+    } else if (cleanedStem !== stem) {
+      addError("whitespace_issue", entry.original, "Überflüssige Leerzeichen", {
+        suggestion: joinPath(folderSegments, cleanedStem, extension),
         suggestionLabel: "Leerzeichen entfernen",
       });
     }
-    return { directory, stem: cleaned, extension };
+    return { folderSegments, stem: cleanedStem, extension };
   };
 
-  const splitSongPrefix = (entry, name, separator, allowWithoutRest) => {
-    const { directory, stem, extension } = name;
-    if (stem === songName) return allowWithoutRest ? { rest: null } : null;
+  const splitSongPrefix = (entry, cleanedName, separator, isSuffixOptional) => {
+    const { folderSegments, stem, extension } = cleanedName;
+    if (stem === songName) return isSuffixOptional ? { suffix: null } : null;
     if (stem.startsWith(songName + " ")) {
-      const rest = stem.slice(songName.length + 1);
-      if (separator === " ") return { rest };
-      if (rest.startsWith("- ")) return { rest: rest.slice(2) || null };
-      warning("missing_separator", entry.original, `„ - “ fehlt → Zusatz „${rest}“`);
-      return { rest };
+      const suffix = stem.slice(songName.length + 1);
+      if (separator === " ") return { suffix };
+      if (suffix.startsWith("- ")) return { suffix: suffix.slice(2) || null };
+      addWarning("missing_separator", entry.original, `„ - “ fehlt → Zusatz „${suffix}“`);
+      return { suffix };
     }
-    const index = separator === " " ? stem.lastIndexOf(" ") : stem.indexOf(separator);
-    if (index < 0) {
-      if (!allowWithoutRest) return null;
-      error("prefix_mismatch", entry.original, `Beginnt nicht mit „${songName}“`, {
-        suggestion: joinPath(directory, songName, extension),
+    const separatorIndex = separator === " " ? stem.lastIndexOf(" ") : stem.indexOf(separator);
+    if (separatorIndex < 0) {
+      if (!isSuffixOptional) return null;
+      addError("prefix_mismatch", entry.original, `Beginnt nicht mit „${songName}“`, {
+        suggestion: joinPath(folderSegments, songName, extension),
         suggestionLabel: songName,
       });
-      return { rest: null };
+      return { suffix: null };
     }
-    const rest = stem.slice(index + separator.length);
-    error("prefix_mismatch", entry.original, `„${stem.slice(0, index)}“ statt „${songName}“`, {
-      suggestion: joinPath(directory, songName + separator + rest, extension),
+    const suffix = stem.slice(separatorIndex + separator.length);
+    addError("prefix_mismatch", entry.original, `„${stem.slice(0, separatorIndex)}“ statt „${songName}“`, {
+      suggestion: joinPath(folderSegments, songName + separator + suffix, extension),
       suggestionLabel: songName,
     });
-    return { rest };
+    return { suffix };
   };
 
   const levelsByName = new Map(
@@ -335,38 +218,38 @@ export async function checkSong({
   const otherLevelNames = reference.levels
     .filter((level) => level !== defaultLevel)
     .map((level) => level.name.normalize("NFC"));
-  const normalizeEntry = (entry) => ({
-    ...entry,
-    name: entry.name.normalize("NFC"),
-    transposition: (entry.transposition ?? "").normalize("NFC"),
+  const normalizeReferenceEntry = (referenceEntry) => ({
+    ...referenceEntry,
+    name: referenceEntry.name.normalize("NFC"),
+    transposition: (referenceEntry.transposition ?? "").normalize("NFC"),
   });
-  const instruments = reference.instruments.map(normalizeEntry);
-  const parts = reference.parts.map(normalizeEntry);
-  const candidates = partCandidates(parts);
-  const viewedPartIds = new Set((reference.instrument_parts ?? []).map((entry) => entry.part_id));
+  const instruments = reference.instruments.map(normalizeReferenceEntry);
+  const parts = reference.parts.map(normalizeReferenceEntry);
+  const partCandidates = listPartCandidates(parts);
+  const viewedPartIds = new Set((reference.instrument_parts ?? []).map((instrumentPart) => instrumentPart.part_id));
 
-  if (sheetEntries.length > 0 && !defaultLevel) {
-    error("missing_default_level", null, "Level „Normal“ fehlt in der Datenbank");
+  if (sheetMusicEntries.length > 0 && !defaultLevel) {
+    addError("missing_default_level", null, "Level „Normal“ fehlt in der Datenbank");
   }
 
-  const pdfChecks = await Promise.all(sheetEntries.map((entry) => inspect.pdf(entry)));
-  const sheetMusic = [];
-  const sheetKeys = new Map();
-  sheetEntries.forEach((entry, index) => {
-    if (!pdfChecks[index]) {
-      error("invalid_file_content", entry.original, "Kein gültiges PDF");
+  const pdfCheckResults = await Promise.all(sheetMusicEntries.map((entry) => inspector.isValidPdf(entry)));
+  const sheetMusicRows = [];
+  const sheetMusicPathsByPartAndLevel = new Map();
+  sheetMusicEntries.forEach((entry, index) => {
+    if (!pdfCheckResults[index]) {
+      addError("invalid_file_content", entry.original, "Kein gültiges PDF");
       return;
     }
-    const name = cleanStem(entry);
-    const split = splitSongPrefix(entry, name, " - ", false);
-    if (!split || !split.rest) {
-      error("invalid_name_pattern", entry.original, "Stimme fehlt im Namen");
+    const cleanedName = cleanStem(entry);
+    const songPrefixSplit = splitSongPrefix(entry, cleanedName, " - ", false);
+    if (!songPrefixSplit || !songPrefixSplit.suffix) {
+      addError("invalid_name_pattern", entry.original, "Stimme fehlt im Namen");
       return;
     }
-    const words = split.rest.split(" ");
+    const words = songPrefixSplit.suffix.split(" ");
     let level = defaultLevel;
     let levelWord = null;
-    let partText = split.rest;
+    let partText = songPrefixSplit.suffix;
     const trailingLevel = levelsByName.get(words.at(-1).toLowerCase());
     if (words.length > 1 && trailingLevel) {
       level = trailingLevel;
@@ -375,256 +258,248 @@ export async function checkSong({
     }
     if (!level) return;
 
-    const resolved = resolvePart(partText, parts);
-    const pathWith = (rest) => joinPath(name.directory, `${songName} - ${rest}`, name.extension);
-    if (resolved.ambiguous) {
+    const partResolution = resolvePart(partText, parts);
+    /** Baut den Notenpfad im selben Ordner aus Songname und dem Zusatz [suffix] */
+    const buildSheetMusicPath = (suffix) => joinPath(cleanedName.folderSegments, `${songName} - ${suffix}`, cleanedName.extension);
+    if (partResolution.isAmbiguous) {
       const transpositions = parts
         .filter((part) => fold(part.name) === fold(partText))
         .map((part) => part.transposition)
         .join(" oder ");
-      error("ambiguous_part", entry.original, `Stimmung fehlt: ${transpositions}`);
+      addError("ambiguous_part", entry.original, `Stimmung fehlt: ${transpositions}`);
       return;
     }
-    if (resolved.unknown) {
+    if (partResolution.isUnknown) {
       if (!levelWord && words.length > 1) {
-        const withoutLast = words.slice(0, -1).join(" ");
-        if (!resolvePart(withoutLast, parts).unknown) {
-          const similarLevel = bestMatch(words.at(-1), otherLevelNames, levelSuggestionCutoff);
-          error("unknown_level", entry.original, `„${words.at(-1)}“ ist kein Level`, {
-            suggestion: similarLevel ? pathWith(`${withoutLast} ${similarLevel}`) : null,
+        const partTextWithoutLastWord = words.slice(0, -1).join(" ");
+        if (!resolvePart(partTextWithoutLastWord, parts).isUnknown) {
+          const similarLevel = findBestMatch(words.at(-1), otherLevelNames, levelSuggestionCutoff);
+          addError("unknown_level", entry.original, `„${words.at(-1)}“ ist kein Level`, {
+            suggestion: similarLevel ? buildSheetMusicPath(`${partTextWithoutLastWord} ${similarLevel}`) : null,
             suggestionLabel: similarLevel,
           });
           return;
         }
       }
-      const similarPart = bestMatch(partText, candidates, suggestionCutoff);
-      error("unknown_part", entry.original, `Stimme „${partText}“ unbekannt`, {
-        suggestion: similarPart ? pathWith(levelWord ? `${similarPart} ${levelWord}` : similarPart) : null,
+      const similarPart = findBestMatch(partText, partCandidates, suggestionCutoff);
+      addError("unknown_part", entry.original, `Stimme „${partText}“ unbekannt`, {
+        suggestion: similarPart ? buildSheetMusicPath(levelWord ? `${similarPart} ${levelWord}` : similarPart) : null,
         suggestionLabel: similarPart,
       });
       return;
     }
-    const key = `${resolved.part.id}:${level.id}`;
-    if (sheetKeys.has(key)) {
-      const other = sheetKeys.get(key);
-      error("duplicate_sheet_music", entry.original, `Doppelt mit „${other.split("/").pop()}“`, { related: other });
+    const partAndLevelKey = `${partResolution.part.id}:${level.id}`;
+    if (sheetMusicPathsByPartAndLevel.has(partAndLevelKey)) {
+      const otherPath = sheetMusicPathsByPartAndLevel.get(partAndLevelKey);
+      addError("duplicate_sheet_music", entry.original, `Doppelt mit „${otherPath.split("/").pop()}“`, { related: otherPath });
       return;
     }
-    sheetKeys.set(key, entry.original);
-    if (!viewedPartIds.has(resolved.part.id)) {
-      warning("part_without_viewers", entry.original, "Sieht in der App niemand");
+    sheetMusicPathsByPartAndLevel.set(partAndLevelKey, entry.original);
+    if (!viewedPartIds.has(partResolution.part.id)) {
+      addWarning("part_without_viewers", entry.original, "Sieht in der App niemand");
     }
-    sheetMusic.push({
+    sheetMusicRows.push({
       path: entry.original,
-      part_id: resolved.part.id,
-      part_label: instrumentLabel(resolved.part),
+      part_id: partResolution.part.id,
+      part_label: formatNameWithTransposition(partResolution.part),
       level_id: level.id,
       level_name: level.name,
     });
   });
 
   const [countInDurations, playbackDurations, timestampTexts] = await Promise.all([
-    Promise.all(countInEntries.map((entry) => inspect.audio(entry))),
-    Promise.all(playbackEntries.map((entry) => inspect.audio(entry))),
-    Promise.all(timestampEntries.map((entry) => inspect.text(entry))),
+    Promise.all(countInEntries.map((entry) => inspector.measureAudioDuration(entry))),
+    Promise.all(playbackEntries.map((entry) => inspector.measureAudioDuration(entry))),
+    Promise.all(timestampEntries.map((entry) => inspector.readText(entry))),
   ]);
 
-  const countIns = new Map();
+  const countInsByName = new Map();
   countInEntries.forEach((entry, index) => {
-    const name = cleanStem(entry);
-    const split = splitSongPrefix(entry, name, " ", false);
-    if (!split || !split.rest) {
-      error("invalid_name_pattern", entry.original, "Einzähler-Name fehlt");
+    const cleanedName = cleanStem(entry);
+    const songPrefixSplit = splitSongPrefix(entry, cleanedName, " ", false);
+    if (!songPrefixSplit || !songPrefixSplit.suffix) {
+      addError("invalid_name_pattern", entry.original, "Einzähler-Name fehlt");
       return;
     }
-    if (countIns.has(fold(split.rest))) {
-      const other = countIns.get(fold(split.rest)).path;
-      error("invalid_name_pattern", entry.original, `Gleicher Name wie „${other.split("/").pop()}“`, { related: other });
+    if (countInsByName.has(fold(songPrefixSplit.suffix))) {
+      const otherPath = countInsByName.get(fold(songPrefixSplit.suffix)).path;
+      addError("invalid_name_pattern", entry.original, `Gleicher Name wie „${otherPath.split("/").pop()}“`, { related: otherPath });
       return;
     }
     const duration = countInDurations[index];
     if (duration == null) {
-      error("invalid_file_content", entry.original, "MP3 nicht lesbar");
+      addError("invalid_file_content", entry.original, "MP3 nicht lesbar");
       return;
     }
-    countIns.set(fold(split.rest), { path: entry.original, name: split.rest, duration_ms: duration });
+    countInsByName.set(fold(songPrefixSplit.suffix), { path: entry.original, name: songPrefixSplit.suffix, duration_ms: duration });
   });
 
-  const playbacksByType = new Map();
-  playbackEntries.forEach((entry, index) => {
-    const name = cleanStem(entry);
-    const split = splitSongPrefix(entry, name, " - ", true);
-    if (!split || split.rest === "") {
-      error("invalid_name_pattern", entry.original, "Zusatz nach „ - “ fehlt");
-      return;
-    }
-    const type = split.rest ?? defaultType;
-    const key = fold(type);
-    if (playbacksByType.has(key)) {
-      const other = playbacksByType.get(key).entry.original;
-      error("invalid_name_pattern", entry.original, `Gleicher Zusatz wie „${other.split("/").pop()}“`, { related: other });
-      return;
-    }
-    playbacksByType.set(key, { entry, type, duration: playbackDurations[index] });
-  });
+  const groupByVariant = (variantEntries, inspectionResultKey, inspectionResults) => {
+    const entriesByVariant = new Map();
+    variantEntries.forEach((entry, index) => {
+      const cleanedName = cleanStem(entry);
+      const songPrefixSplit = splitSongPrefix(entry, cleanedName, " - ", true);
+      if (!songPrefixSplit || songPrefixSplit.suffix === "") {
+        addError("invalid_name_pattern", entry.original, "Zusatz nach „ - “ fehlt");
+        return;
+      }
+      const variant = songPrefixSplit.suffix ?? defaultVariant;
+      const variantKey = fold(variant);
+      if (entriesByVariant.has(variantKey)) {
+        const otherPath = entriesByVariant.get(variantKey).entry.original;
+        addError("invalid_name_pattern", entry.original, `Gleicher Zusatz wie „${otherPath.split("/").pop()}“`, { related: otherPath });
+        return;
+      }
+      entriesByVariant.set(variantKey, { entry, variant, [inspectionResultKey]: inspectionResults[index] });
+    });
+    return entriesByVariant;
+  };
+  const playbacksByVariant = groupByVariant(playbackEntries, "duration", playbackDurations);
+  const timestampFilesByVariant = groupByVariant(timestampEntries, "timestamps", timestampTexts);
 
-  const timestampsByType = new Map();
-  timestampEntries.forEach((entry, index) => {
-    const name = cleanStem(entry);
-    const split = splitSongPrefix(entry, name, " - ", true);
-    if (!split || split.rest === "") {
-      error("invalid_name_pattern", entry.original, "Zusatz nach „ - “ fehlt");
-      return;
-    }
-    const type = split.rest ?? defaultType;
-    const key = fold(type);
-    if (timestampsByType.has(key)) {
-      const other = timestampsByType.get(key).entry.original;
-      error("invalid_name_pattern", entry.original, `Gleicher Zusatz wie „${other.split("/").pop()}“`, { related: other });
-      return;
-    }
-    timestampsByType.set(key, { entry, type, text: timestampTexts[index] });
-  });
-
-  const { variantGroup, typeInstrumentIds, typeSegmentFindings } = createTypeRules(instruments);
-  const checkTypeInstrument = (entry, type) => {
-    const segments = type.split(" - ");
-    const { directory, extension } = splitPath(entry.path);
-    const renamedTo = (index, replacement) =>
+  const { findVariantGroup, findVariantInstrumentIds, checkVariantSegments } = createVariantRules(instruments);
+  const checkVariantInstruments = (entry, variant) => {
+    const variantSegments = variant.split(" - ");
+    const { folderSegments, extension } = splitPath(entry.path);
+    const buildRenamedPath = (replacedIndex, replacement) =>
       joinPath(
-        directory,
-        `${songName} - ${segments.map((other, otherIndex) => (otherIndex === index ? replacement : other)).join(" - ")}`,
+        folderSegments,
+        `${songName} - ${variantSegments.map((variantSegment, variantSegmentIndex) => (variantSegmentIndex === replacedIndex ? replacement : variantSegment)).join(" - ")}`,
         extension,
       );
-    for (const finding of typeSegmentFindings(type)) {
-      add(
+    for (const finding of checkVariantSegments(variant)) {
+      addMessage(
         finding.severity,
         finding.code,
         entry.original,
         finding.text,
-        finding.replacement ? { suggestion: renamedTo(finding.index, finding.replacement), suggestionLabel: finding.replacement } : {},
+        finding.replacement ? { suggestion: buildRenamedPath(finding.index, finding.replacement), suggestionLabel: finding.replacement } : {},
       );
     }
   };
-  for (const playback of playbacksByType.values()) checkTypeInstrument(playback.entry, playback.type);
-  for (const timestamp of timestampsByType.values()) checkTypeInstrument(timestamp.entry, timestamp.type);
+  for (const playback of playbacksByVariant.values()) checkVariantInstruments(playback.entry, playback.variant);
+  for (const timestampFile of timestampFilesByVariant.values()) checkVariantInstruments(timestampFile.entry, timestampFile.variant);
 
-  const playbackTypesWithoutTimestamps = [...playbacksByType]
-    .filter(([key]) => !timestampsByType.has(key))
-    .map(([, playback]) => playback.type);
-  for (const [key, timestamp] of timestampsByType) {
-    if (playbacksByType.has(key)) continue;
-    const similar = bestMatch(timestamp.type, playbackTypesWithoutTimestamps, suggestionCutoff);
-    const { directory, extension } = splitPath(timestamp.entry.path);
-    error("orphan_timestamps", timestamp.entry.original, "TXT ohne passende MP3", {
+  const variantsWithoutTimestamps = [...playbacksByVariant]
+    .filter(([variantKey]) => !timestampFilesByVariant.has(variantKey))
+    .map(([, playback]) => playback.variant);
+  for (const [variantKey, timestampFile] of timestampFilesByVariant) {
+    if (playbacksByVariant.has(variantKey)) continue;
+    const similarVariant = findBestMatch(timestampFile.variant, variantsWithoutTimestamps, suggestionCutoff);
+    const { folderSegments, extension } = splitPath(timestampFile.entry.path);
+    addError("orphan_timestamps", timestampFile.entry.original, "TXT ohne passende MP3", {
       suggestion:
-        similar == null
+        similarVariant == null
           ? null
-          : joinPath(directory, fold(similar) === fold(defaultType) ? songName : `${songName} - ${similar}`, extension),
-      suggestionLabel: similar,
+          : joinPath(folderSegments, fold(similarVariant) === fold(defaultVariant) ? songName : `${songName} - ${similarVariant}`, extension),
+      suggestionLabel: similarVariant,
     });
   }
 
-  const usedCountIns = new Set();
-  const playbacks = [];
-  const letterSequences = [];
-  for (const [key, playback] of playbacksByType) {
-    const { entry } = playback;
-    let usable = true;
+  const usedCountInNames = new Set();
+  const playbackRows = [];
+  const rehearsalMarkSequences = [];
+  for (const [variantKey, playback] of playbacksByVariant) {
+    const playbackEntry = playback.entry;
+    let isUsable = true;
     if (playback.duration == null) {
-      error("invalid_file_content", entry.original, "MP3 nicht lesbar");
-      usable = false;
+      addError("invalid_file_content", playbackEntry.original, "MP3 nicht lesbar");
+      isUsable = false;
     }
-    const timestamp = timestampsByType.get(key);
-    if (!timestamp) {
-      warning("missing_timestamps", entry.original, "Keine TXT, also ohne Buchstaben");
-      if (usable) {
-        playbacks.push({
-          path: entry.original,
-          type: playback.type,
+    const timestampFile = timestampFilesByVariant.get(variantKey);
+    if (!timestampFile) {
+      addWarning("missing_timestamps", playbackEntry.original, "Keine TXT, also ohne Buchstaben");
+      if (isUsable) {
+        playbackRows.push({
+          path: playbackEntry.original,
+          type: playback.variant,
           duration_ms: playback.duration,
-          suggested_instrument_ids: typeInstrumentIds(playback.type),
+          suggested_instrument_ids: findVariantInstrumentIds(playback.variant),
           letters: [],
         });
       }
       continue;
     }
-    const txtPath = timestamp.entry.original;
-    if (timestamp.text == null) {
-      error("invalid_encoding", txtPath, "TXT nicht als UTF-8 gespeichert");
+    const timestampPath = timestampFile.entry.original;
+    if (timestampFile.timestamps == null) {
+      addError("invalid_encoding", timestampPath, "TXT nicht als UTF-8 gespeichert");
       continue;
     }
-    const { letters, problems } = parseTimestamps(timestamp.text);
-    for (const problem of problems) {
-      error(problem.code, txtPath, problem.text, { line: problem.line });
+    const { rehearsalMarks, lineFindings } = parseTimestamps(timestampFile.timestamps);
+    for (const lineFinding of lineFindings) {
+      addError(lineFinding.code, timestampPath, lineFinding.text, { line: lineFinding.line });
     }
-    if (problems.length > 0) usable = false;
-    if (letters.length === 0 && problems.length === 0) {
-      error("empty_timestamps", txtPath, "TXT ist leer");
+    if (lineFindings.length > 0) isUsable = false;
+    if (rehearsalMarks.length === 0 && lineFindings.length === 0) {
+      addError("empty_timestamps", timestampPath, "TXT ist leer");
       continue;
     }
-    const duplicateIndexes = duplicateLetterIndexes(letters);
-    letters.forEach((letter, index) => {
-      usedCountIns.add(fold(letter.count_in));
-      if (!isValidLetter(letter.name)) {
-        error("invalid_letter", txtPath, `„${letter.name}“ ist kein gültiger Buchstabe`, { line: letter.line });
-        usable = false;
+    const duplicateIndexes = findDuplicateRehearsalMarkIndexes(rehearsalMarks);
+    rehearsalMarks.forEach((rehearsalMark, index) => {
+      usedCountInNames.add(fold(rehearsalMark.count_in));
+      if (!isValidRehearsalMark(rehearsalMark.name)) {
+        addError("invalid_letter", timestampPath, `„${rehearsalMark.name}“ ist kein gültiger Buchstabe`, { line: rehearsalMark.line });
+        isUsable = false;
       }
       if (duplicateIndexes.has(index)) {
-        error("duplicate_letter", txtPath, `„${letter.name}“ doppelt`, { line: letter.line });
-        usable = false;
+        addError("duplicate_letter", timestampPath, `„${rehearsalMark.name}“ doppelt`, { line: rehearsalMark.line });
+        isUsable = false;
       }
-      if (index > 0 && letter.position_ms === letters[index - 1].position_ms) {
-        error("duplicate_position", txtPath, `„${letter.name}“ an gleicher Stelle wie „${letters[index - 1].name}“`, { line: letter.line });
-        usable = false;
-      } else if (index > 0 && letter.position_ms < letters[index - 1].position_ms) {
-        error("letters_not_ascending", txtPath, `„${letter.name}“ liegt zeitlich vor „${letters[index - 1].name}“`, { line: letter.line });
-        usable = false;
+      if (index > 0 && rehearsalMark.position_ms === rehearsalMarks[index - 1].position_ms) {
+        addError("duplicate_position", timestampPath, `„${rehearsalMark.name}“ an gleicher Stelle wie „${rehearsalMarks[index - 1].name}“`, { line: rehearsalMark.line });
+        isUsable = false;
+      } else if (index > 0 && rehearsalMark.position_ms < rehearsalMarks[index - 1].position_ms) {
+        addError("letters_not_ascending", timestampPath, `„${rehearsalMark.name}“ liegt zeitlich vor „${rehearsalMarks[index - 1].name}“`, { line: rehearsalMark.line });
+        isUsable = false;
       }
-      if (playback.duration != null && letter.position_ms > playback.duration) {
-        error("letter_after_end", txtPath, `„${letter.name}“ nach MP3-Ende (${formatMinutes(playback.duration)})`, { line: letter.line });
-        usable = false;
+      if (playback.duration != null && rehearsalMark.position_ms > playback.duration) {
+        addError("letter_after_end", timestampPath, `„${rehearsalMark.name}“ nach MP3-Ende (${formatMinutes(playback.duration)})`, { line: rehearsalMark.line });
+        isUsable = false;
       }
-      if (countIns.has(fold(letter.count_in))) {
-        letter.count_in = countIns.get(fold(letter.count_in)).name;
+      if (countInsByName.has(fold(rehearsalMark.count_in))) {
+        rehearsalMark.count_in = countInsByName.get(fold(rehearsalMark.count_in)).name;
       } else {
-        const longer = [...countIns.values()].map((countIn) => countIn.name).find((name) => fold(name).endsWith(` ${fold(letter.count_in)}`));
-        const hint = longer ? ` – Songname zu kurz? Es gibt „${longer}“` : "";
-        error("unknown_count_in", txtPath, `Einzähler „${letter.count_in}“ fehlt${hint}`, { line: letter.line });
-        usable = false;
+        const longerCountInName = [...countInsByName.values()].map((countIn) => countIn.name).find((countInName) => fold(countInName).endsWith(` ${fold(rehearsalMark.count_in)}`));
+        const countInHint = longerCountInName ? ` – Songname zu kurz? Es gibt „${longerCountInName}“` : "";
+        addError("unknown_count_in", timestampPath, `Einzähler „${rehearsalMark.count_in}“ fehlt${countInHint}`, { line: rehearsalMark.line });
+        isUsable = false;
       }
     });
-    letterSequences.push({
-      type: playback.type,
-      group: variantGroup(playback.type),
-      path: txtPath,
-      letters,
+    rehearsalMarkSequences.push({
+      variant: playback.variant,
+      group: findVariantGroup(playback.variant),
+      path: timestampPath,
+      rehearsalMarks,
     });
-    const firstLetter = firstLetterFinding(letters);
-    if (firstLetter) {
-      warning("first_letter_not_at_start", txtPath, firstLetter.text, { line: firstLetter.line });
+    const startFinding = checkFirstRehearsalMarkAtStart(rehearsalMarks);
+    if (startFinding) {
+      addWarning("first_letter_not_at_start", timestampPath, startFinding.text, { line: startFinding.line });
     }
-    const countInNames = [...countIns.values()].map((countIn) => countIn.name);
-    for (const finding of countInTempoFindings(playback.type, letters, countInNames)) {
-      warning("count_in_tempo_mismatch", txtPath, finding.text, { line: finding.line });
+    const countInNames = [...countInsByName.values()].map((countIn) => countIn.name);
+    for (const tempoFinding of checkCountInTempo(playback.variant, rehearsalMarks, countInNames)) {
+      addWarning("count_in_tempo_mismatch", timestampPath, tempoFinding.text, { line: tempoFinding.line });
     }
-    if (!usable) continue;
-    playbacks.push({
-      path: entry.original,
-      type: playback.type,
+    if (!isUsable) continue;
+    playbackRows.push({
+      path: playbackEntry.original,
+      type: playback.variant,
       duration_ms: playback.duration,
-      suggested_instrument_ids: typeInstrumentIds(playback.type),
-      letters: letters.map(({ name, position_ms, count_in }) => ({ name, position_ms, count_in })),
+      suggested_instrument_ids: findVariantInstrumentIds(playback.variant),
+      letters: rehearsalMarks.map((rehearsalMark) => ({
+        name: rehearsalMark.name,
+        position_ms: rehearsalMark.position_ms,
+        count_in: rehearsalMark.count_in,
+      })),
     });
   }
 
-  for (const finding of variantFindings(letterSequences)) {
-    warning(finding.code, finding.sequence.path, finding.text, { line: finding.line });
+  for (const finding of compareVariants(rehearsalMarkSequences)) {
+    addWarning(finding.code, finding.sequence.path, finding.text, { line: finding.line });
   }
 
-  for (const countIn of countIns.values()) {
-    if (!usedCountIns.has(fold(countIn.name))) {
-      error("unused_count_in", countIn.path, "Von keiner TXT benutzt");
+  for (const countIn of countInsByName.values()) {
+    if (!usedCountInNames.has(fold(countIn.name))) {
+      addError("unused_count_in", countIn.path, "Von keiner TXT benutzt");
     }
   }
 
@@ -632,11 +507,148 @@ export async function checkSong({
     song_name: songName,
     can_upload: !messages.some((message) => message.severity === "error"),
     messages,
-    sheet_music: sheetMusic,
-    playbacks,
-    count_ins: [...countIns.values()],
-    timestamp_pairs: [...playbacksByType]
-      .filter(([key]) => timestampsByType.has(key))
-      .map(([key, playback]) => ({ audio_path: playback.entry.original, timestamps_path: timestampsByType.get(key).entry.original })),
+    sheet_music: sheetMusicRows,
+    playbacks: playbackRows,
+    count_ins: [...countInsByName.values()],
+    timestamp_pairs: [...playbacksByVariant]
+      .filter(([variantKey]) => timestampFilesByVariant.has(variantKey))
+      .map(([variantKey, playback]) => ({ audio_path: playback.entry.original, timestamps_path: timestampFilesByVariant.get(variantKey).entry.original })),
   };
+}
+
+// Pfade
+/**
+ * Prüft, ob die Datei in [path] die Endung [extension] hat, egal in welcher Schreibweise
+ * [extension] klein und mit Punkt, z. B. ".pdf"
+ */
+function hasExtension(path, extension) {
+  return splitPath(path).extension.toLowerCase() === extension;
+}
+
+function splitPath(path) {
+  const pathSegments = path.split("/");
+  const fileName = pathSegments.pop();
+  const dotIndex = fileName.lastIndexOf(".");
+  return {
+    folderSegments: pathSegments,
+    stem: dotIndex > 0 ? fileName.slice(0, dotIndex) : fileName,
+    extension: dotIndex > 0 ? fileName.slice(dotIndex) : "",
+  };
+}
+
+/** Setzt Ordner, Dateinamen ohne Endung und Endung wieder zu einem Pfad zusammen */
+function joinPath(folderSegments, stem, extension) {
+  return [...folderSegments, stem + extension].join("/");
+}
+
+// Stimmen
+function listPartCandidates(parts) {
+  const partCandidates = [];
+  for (const part of parts) {
+    partCandidates.push(formatNameWithTransposition(part));
+    const partsWithSameName = parts.filter((otherPart) => fold(otherPart.name) === fold(part.name));
+    if (partsWithSameName.length === 1) partCandidates.push(part.name);
+  }
+  return partCandidates;
+}
+
+function resolvePart(partText, parts) {
+  const transpositionMatch = /^(.+) in (\S+)$/.exec(partText);
+  if (transpositionMatch) {
+    const matchingParts = parts.filter(
+      (part) =>
+        fold(part.name) === fold(transpositionMatch[1]) &&
+        fold(part.transposition) === fold(transpositionMatch[2]),
+    );
+    if (matchingParts.length === 1) return { part: matchingParts[0] };
+  }
+  const partsWithSameName = parts.filter((part) => fold(part.name) === fold(partText));
+  if (partsWithSameName.length === 1) return { part: partsWithSameName[0] };
+  if (partsWithSameName.length > 1) return { isAmbiguous: true };
+  return { isUnknown: true };
+}
+
+// Timestamps
+function parseTimestamps(timestamps) {
+  const rehearsalMarks = [];
+  const lineFindings = [];
+  const lines = timestamps.replace(/^﻿/, "").split(/\r\n|\n|\r/);
+  lines.forEach((rawLine, index) => {
+    const lineNumber = index + 1;
+    if (rawLine.trim() === "") return;
+    if (hasInvisibleCharacter(rawLine)) {
+      lineFindings.push({ code: "invisible_character_text", line: lineNumber, text: "Unsichtbares Zeichen in der Zeile" });
+      return;
+    }
+    const fields = rawLine.trim().split(/\s+/);
+    if (fields.length < 3) {
+      lineFindings.push({
+        code: "invalid_timestamp_line",
+        line: lineNumber,
+        text: "Zeile unvollständig (Buchstabe, Zeit, Einzähler)",
+      });
+      return;
+    }
+    const timeMatch = /^(\d{2}):(\d{2}):(\d{2})$/.exec(fields[1]);
+    if (!timeMatch) {
+      lineFindings.push({
+        code: "invalid_timestamp_line",
+        line: lineNumber,
+        text: `„${fields[1]}“ ist keine Zeit (MM:SS:FF)`,
+      });
+      return;
+    }
+    const minutes = Number(timeMatch[1]);
+    const seconds = Number(timeMatch[2]);
+    const frames = Number(timeMatch[3]);
+    if (seconds > 59 || frames > 29) {
+      lineFindings.push({
+        code: "invalid_frames",
+        line: lineNumber,
+        text: `„${fields[1]}“ ungültig (max. 59 s, 29 Frames)`,
+      });
+      return;
+    }
+    rehearsalMarks.push({
+      name: fields[0],
+      position_ms: (minutes * 60 + seconds) * 1000 + Math.round((frames / 30) * 1000),
+      count_in: fields.slice(2).join(" "),
+      line: lineNumber,
+    });
+  });
+  return { rehearsalMarks, lineFindings };
+}
+
+/** Prüft, ob [name] ein gültiger Buchstabe ist: A bis Z, Zahl, Sprungmarke oder Coda */
+function isValidRehearsalMark(name) {
+  return /^[A-Z]$/.test(name) || /^\d+$/.test(name) || jumpMarks.has(name) || name === "Coda";
+}
+
+// Namen und Zeitangaben
+/**
+ * Prüft, ob der Text ein unsichtbares Format- oder Steuerzeichen enthält
+ * Setzt vorher lastIndex zurück, weil der Ausdruck global ist
+ */
+export function hasInvisibleCharacter(text) {
+  invisibleCharacters.lastIndex = 0;
+  return invisibleCharacters.test(text);
+}
+
+/** Prüft, ob der Dateiname eine macOS-Nebendatei ist (.DS_Store oder ._…), die die Prüfung übergeht */
+export function isIgnoredName(name) {
+  return name === ".DS_Store" || name.startsWith("._");
+}
+
+export function formatNameWithTransposition(instrumentOrPart) {
+  return instrumentOrPart.transposition
+    ? `${instrumentOrPart.name} in ${instrumentOrPart.transposition}`
+    : instrumentOrPart.name;
+}
+
+export function formatPosition(milliseconds) {
+  const totalSeconds = Math.floor(milliseconds / 1000);
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  const remainingMilliseconds = milliseconds % 1000;
+  return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}.${String(remainingMilliseconds).padStart(3, "0")}`;
 }

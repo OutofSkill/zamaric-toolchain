@@ -5,10 +5,12 @@ Container 1 (nginx) leitet alle Anfragen an /api/* unverändert hierher weiter.
 Fehlerbehandlung, Origin-Prüfung und Login kommen aus shared/web.py.
 """
 
+# Standardbibliothek
+from contextlib import asynccontextmanager
 import logging
 import sys
-from contextlib import asynccontextmanager
 
+# Eigene Dateien
 import board
 import database
 import file_checks
@@ -28,15 +30,15 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 @asynccontextmanager
 async def lifespan(app):
     monitor.start()
-    board.start()
+    board.start_backups()
     try:
         yield
     finally:
-        await board.stop()
+        await board.stop_backups()
         await monitor.stop()
 
 
-app = create_app(lifespan=lifespan)
+app = create_app(lifespan=lifespan)  # FastAPI-App mit Fehlerbehandlung und Login aus shared/web.py, Einstieg für uvicorn
 app.include_router(board.router)
 app.include_router(database.router)
 app.include_router(file_checks.router)

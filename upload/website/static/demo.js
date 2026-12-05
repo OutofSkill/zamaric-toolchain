@@ -1,4 +1,4 @@
-const instrumentRows = [
+const instrumentRows = [ // Instrumente als Paare aus Name und Stimmung
   ["Akkordeon", "C"],
   ["Akkordinstrument", "C"],
   ["Altflöte", "G"],
@@ -25,7 +25,7 @@ const instrumentRows = [
   ["Tuba", "C"],
 ];
 
-const extraPartRows = [
+const extraPartRows = [ // Zusätzliche Stimmen aus Name, Stimmung, Gültigkeit für die ganze Stimmung und Instrumentnamen
   ["Akkordblatt", "C", false, ["Akkordeon", "Akkordinstrument", "Gitarre"]],
   ["DrumSet Große Trommel", "", false, ["DrumSet"]],
   ["DrumSet Hi-Hat", "", false, ["DrumSet"]],
@@ -36,26 +36,26 @@ const extraPartRows = [
   ["in F Stimmung", "F", true, []],
 ];
 
-const instruments = instrumentRows.map(([name, transposition], index) => ({
+const instruments = instrumentRows.map(([name, transposition], index) => ({ // Instrumente mit IDs ab 1
   id: index + 1,
   name,
   transposition,
 }));
 
-const parts = [
-  ...instruments.map(({ name, transposition }) => ({ name, transposition, forWholeTransposition: false, instrumentNames: [] })),
-  ...extraPartRows.map(([name, transposition, forWholeTransposition, instrumentNames]) => ({
+const parts = [ // Stimmen mit IDs ab 101: je Instrument eine, danach die zusätzlichen
+  ...instruments.map(({ name, transposition }) => ({ name, transposition, isForWholeTransposition: false, instrumentNames: [] })),
+  ...extraPartRows.map(([name, transposition, isForWholeTransposition, instrumentNames]) => ({
     name,
     transposition,
-    forWholeTransposition,
+    isForWholeTransposition,
     instrumentNames,
   })),
 ].map((part, index) => ({ ...part, id: 101 + index }));
 
-const instrumentParts = parts.flatMap((part) =>
+const instrumentParts = parts.flatMap((part) => // Zuordnung Stimme zu Instrument wie in der Tabelle instrument_part
   instruments
     .filter((instrument) =>
-      part.forWholeTransposition
+      part.isForWholeTransposition
         ? part.transposition !== "" && instrument.transposition === part.transposition
         : part.instrumentNames.includes(instrument.name) ||
           (instrument.name === part.name && instrument.transposition === part.transposition),
@@ -63,7 +63,7 @@ const instrumentParts = parts.flatMap((part) =>
     .map((instrument) => ({ part_id: part.id, instrument_id: instrument.id })),
 );
 
-export const demoReference = {
+export const demoReference = { // Nachschlagedaten des Demo-Modus wie von /api/reference
   categories: [
     { id: 1, name: "Grande Fanfare" },
     { id: 2, name: "Absolute Beginners Brass" },
@@ -89,7 +89,7 @@ export const demoReference = {
   ],
 };
 
-export const demoExistingSong = {
+export const demoExistingSong = { // Bestehender Demo-Song für den Änderungsmodus wie von /api/songs/{song_id}
   song_id: 1,
   release_at: "2026-10-22T02:00:00.000000+00:00",
   pending_release_at: null,
