@@ -1,11 +1,24 @@
-import { checkSong, formatPosition, groupableWarnings, hasInvisible, instrumentLabel, isIgnoredName, warningOrder } from "./check.js";
-import { demoExistingSong, demoReference } from "./demo.js";
+// Pakete
 import { sha256 } from "./vendor/sha256.min.js";
 
-const demo = new URLSearchParams(location.search).has("demo");
-const root = document.getElementById("app");
+// Eigene Dateien
+import {
+  checkSong,
+  formatNameWithTransposition,
+  formatPosition,
+  groupableWarnings,
+  hasInvisibleCharacter,
+  isIgnoredName,
+  warningOrder,
+} from "./check.js";
+import { demoExistingSong, demoReference } from "./demo.js";
 
-const steps = [
+// Seite
+const isDemo = new URLSearchParams(location.search).has("demo"); // Merker für den Testmodus (?demo)
+const root = document.getElementById("app"); // Wurzelelement der Seite
+const sessionCheckIntervalMilliseconds = 60 * 1000; // Abstand der Session-Prüfungen
+
+const steps = [ // Schritte des Assistenten in ihrer Reihenfolge
   { id: "folder", title: "Ordner" },
   { id: "category", title: "Kategorie" },
   { id: "sheetMusic", title: "Noten" },
@@ -13,7 +26,46 @@ const steps = [
   { id: "overview", title: "Überblick" },
 ];
 
-const uploadErrors = {
+// Zustand
+const state = { // Zustand des Assistenten
+  step: 0, // Index des aktuellen Schritts
+  reference: null, // Nachschlagedaten vom Server
+  categoryId: null, // Gewählte Kategorie
+  songName: null, // Name des gewählten Song-Ordners
+  files: [], // Eingelesene Dateien mit Pfad, Größe und File
+  folders: null, // Unterordner beim Hineinziehen, beim Auswählen null
+  renames: {}, // Übernommene Umbenennungen, alter Pfad auf neuen
+  checkResult: null, // Ergebnis von checkSong
+  confirmedWarnings: new Set(), // Schlüssel der bestätigten Warnungen
+  cardIndexByArea: new Map(), // Sichtbare Karte des Kartenstapels je Bereich
+  cardMotion: null, // Richtung der nächsten Kartenanimation
+  release: { mode: "earliest", date: "", month: "" }, // Gewählte Freigabe und angezeigter Kalendermonat
+  publisher: { name: "", url: "" }, // Eingaben zu den Verlagsnoten
+  update: null, // Gewählte Aktualisierung eines bestehenden Songs
+  isUpdateLoading: false, // Merker für laufendes Laden des bestehenden Songs
+  updateError: null, // Fehlertext beim Laden des bestehenden Songs
+  sha256ByPath: new Map(), // Prüfsummen der Dateien beim Aktualisieren
+  shouldPlayUnderCountIn: false, // Merker für mitlaufendes Playback unter dem Einzähler
+  excludedPaths: new Set(), // Ausgelassene Dateien und Ordner
+  openPickerPaths: new Set(), // Playbacks mit aufgeklappter Instrumentauswahl
+  listFilterByStep: new Map(), // Gewählter Dateifilter je Schritt
+  visibilityByPath: new Map(), // Sichtbarkeit je Playback
+  isChecking: false, // Merker für laufende Prüfung
+  folderError: null, // Fehlertext beim Einlesen des Ordners
+  checkError: null, // Fehlertext der Prüfung
+  upload: null, // Stand des Uploads
+  shouldShowAllSongs: false, // Merker für aufgeklappte Liste aller Songs
+  songSearch: "", // Suchtext in der Liste aller Songs
+  songCategoryFilter: null, // Kategoriefilter in der Liste aller Songs
+};
+const inspectionCache = new Map(); // Ergebnisse der Dateiprüfungen je Art und Datei
+let sharedAudioContext = null; // Gemeinsamer AudioContext, erst bei Bedarf angelegt
+let isSignedIn = false; // Merker für gültige Anmeldung
+let loginDialog = null; // Offener Anmeldedialog
+let isReferenceRefreshRunning = false; // Merker für laufendes Neuladen der Nachschlagedaten
+
+// Fehlertexte
+const uploadErrors = { // Fehlertexte zu den Fehlercodes des Uploads
   unauthorized: "Anmeldung abgelaufen. Bitte neu anmelden.",
   forbidden: "Dieser Account darf nicht hochladen.",
   song_exists: "Song gibt es in dieser Kategorie schon.",
@@ -26,9 +78,16 @@ const uploadErrors = {
   database_failed: "Eintragen fehlgeschlagen. Später erneut versuchen.",
 };
 
-const groupMinimum = 4;
+const loginErrors = { // Fehlertexte zu den Fehlercodes der Anmeldung
+  invalid_credentials: "Passwort falsch.",
+  forbidden: "Dieser Account darf nicht hochladen.",
+  too_many_attempts: "Zu viele Versuche. In ein paar Minuten erneut versuchen.",
+};
 
-const groupTitles = {
+// Meldungen
+const minimumGroupSize = 4; // Mindestzahl gleicher Meldungen für eine Gruppe
+
+const groupTitles = { // Überschriften der Meldungsgruppen je Code
   unexpected_entry: "Datei oder Ordner an falscher Stelle",
   unexpected_folder: "Unerlaubter Unterordner",
   wrong_file_type: "Falscher Dateityp",
@@ -66,98 +125,7 @@ const groupTitles = {
   first_letter_not_at_start: "Erster Buchstabe nicht bei 0:00",
 };
 
-const loginErrors = {
-  invalid_credentials: "Passwort falsch.",
-  forbidden: "Dieser Account darf nicht hochladen.",
-  too_many_attempts: "Zu viele Versuche. In ein paar Minuten erneut versuchen.",
-};
-
-const state = {
-  step: 0,
-  reference: null,
-  categoryId: null,
-  songName: null,
-  files: [],
-  directories: null,
-  renames: {},
-  result: null,
-  confirmed: new Set(),
-  cardIndex: new Map(),
-  cardMotion: null,
-  release: { mode: "earliest", date: "", month: "" },
-  publisher: { name: "", url: "" },
-  update: null,
-  updateLoading: false,
-  updateError: null,
-  hashes: new Map(),
-  playUnderCountIn: false,
-  excluded: new Set(),
-  openPickers: new Set(),
-  listFilter: new Map(),
-  settings: new Map(),
-  checking: false,
-  folderError: null,
-  checkError: null,
-  upload: null,
-  showAllSongs: false,
-  songSearch: "",
-  songCategoryFilter: null,
-};
-
-const inspectionCache = new Map();
-const sessionCheckIntervalMs = 60 * 1000;
-let sharedAudioContext = null;
-let signedIn = false;
-let loginDialog = null;
-let referenceRefreshRunning = false;
-
-class SessionExpired extends Error {}
-
-function h(tag, props = {}, ...children) {
-  const element = document.createElement(tag);
-  for (const [key, value] of Object.entries(props)) {
-    if (value == null || value === false) continue;
-    if (key === "class") element.className = value;
-    else if (key === "style") element.style.cssText = value;
-    else if (key.startsWith("on")) element.addEventListener(key.slice(2), value);
-    else if (typeof value !== "string" && key in element) element[key] = value;
-    else element.setAttribute(key, value === true ? "" : value);
-  }
-  for (const child of children.flat(Infinity)) {
-    if (child == null || child === false) continue;
-    element.append(child instanceof Node ? child : document.createTextNode(String(child)));
-  }
-  return element;
-}
-
-function ownValue(object, key) {
-  return Object.hasOwn(object, key) ? object[key] : undefined;
-}
-
-function basename(path) {
-  return path.split("/").pop();
-}
-
-function formatDuration(milliseconds) {
-  const totalSeconds = Math.round(milliseconds / 1000);
-  return `${Math.floor(totalSeconds / 60)}:${String(totalSeconds % 60).padStart(2, "0")}`;
-}
-
-function formatBytes(bytes) {
-  return bytes >= 1024 * 1024
-    ? `${(bytes / 1024 / 1024).toFixed(1).replace(".", ",")} MB`
-    : `${Math.max(1, Math.round(bytes / 1024))} KB`;
-}
-
-function plural(count, singular, pluralForm) {
-  return `${count} ${count === 1 ? singular : pluralForm}`;
-}
-
-function warningKey(message) {
-  return `${message.code}|${message.path}|${message.text}`;
-}
-
-const textFileCodes = new Set([
+const timestampFileCodes = new Set([ // Codes, deren Meldung eine Timestamp-Datei betrifft
   "orphan_timestamps",
   "empty_timestamps",
   "invalid_encoding",
@@ -172,98 +140,472 @@ const textFileCodes = new Set([
   "unknown_count_in",
 ]);
 
-const fileCodes = new Set(["wrong_file_type", "invalid_file_content", "file_too_large", "invalid_name_pattern"]);
+const fileCodes = new Set(["wrong_file_type", "invalid_file_content", "file_too_large", "invalid_name_pattern"]); // Codes, deren Meldung eine ganze Datei betrifft
+const replaceableCodes = new Set([...timestampFileCodes, "invalid_file_content", "file_too_large"]); // Codes, bei denen sich die Datei ersetzen lässt
 
-function isExcluded(path) {
-  for (const excluded of state.excluded) {
-    if (path === excluded || path.startsWith(`${excluded}/`)) return true;
+// Aktualisieren
+const updateModes = [ // Arten der Aktualisierung mit Titel und Beschreibung
+  ["all", "Song aktualisieren", "Noten und Playbacks"],
+  ["sheetMusic", "Nur Noten aktualisieren", "Ordner „Playbacks“ wird ignoriert"],
+  ["playbacks", "Nur Playbacks aktualisieren", "Ordner „Noten“ wird ignoriert"],
+];
+
+const updateModeSummaries = { all: "Noten und Playbacks", sheetMusic: "Nur Noten", playbacks: "Nur Playbacks" }; // Kurztexte der Aktualisierungsarten für den Überblick
+const updateModeFolders = { sheetMusic: "Noten", playbacks: "Playbacks" }; // Einziger berücksichtigter Ordner je Aktualisierungsart
+const hiddenStepsByUpdateMode = { sheetMusic: [3], playbacks: [2] }; // Ausgeblendete Schritte je Aktualisierungsart
+const changeLabels = { new: "neu", changed: "geändert", unchanged: "unverändert" }; // Beschriftungen der Änderungsstände
+
+// Dateien auslesen
+const sha256ChunkBytes = 8 * 1024 * 1024; // Größe der Stücke beim Berechnen der Prüfsumme
+
+const inspector = { // Funktionen, mit denen checkSong die Dateien ausliest
+  isValidPdf: (entry) =>
+    cacheInspection(entry, "pdf", async () => {
+      const decoder = new TextDecoder("windows-1252");
+      const headBytes = new Uint8Array(await entry.file.slice(0, 4).arrayBuffer());
+      const tailBytes = new Uint8Array(await entry.file.slice(-1024).arrayBuffer());
+      return decoder.decode(headBytes) === "%PDF" && decoder.decode(tailBytes).includes("%%EOF");
+    }),
+  measureAudioDuration: (entry) =>
+    cacheInspection(entry, "audio", async () => {
+      const fileBuffer = await entry.file.arrayBuffer();
+      const headBytes = new Uint8Array(fileBuffer.slice(0, 3));
+      const hasId3Tag = headBytes[0] === 0x49 && headBytes[1] === 0x44 && headBytes[2] === 0x33;
+      const hasFrameSync = headBytes[0] === 0xff && (headBytes[1] & 0xe0) === 0xe0;
+      if (!hasId3Tag && !hasFrameSync) return null;
+      try {
+        const audioData = await getAudioContext().decodeAudioData(fileBuffer);
+        return Math.round(audioData.duration * 1000);
+      } catch {
+        return null;
+      }
+    }),
+  readText: (entry) =>
+    cacheInspection(entry, "text", async () => {
+      try {
+        return new TextDecoder("utf-8", { fatal: true }).decode(await entry.file.arrayBuffer());
+      } catch {
+        return null;
+      }
+    }),
+};
+
+// Entwurf
+const draftKey = "zamaric-upload-draft"; // localStorage-Schlüssel des Entwurfs
+const draftMaximumAgeMilliseconds = 7 * 24 * 60 * 60 * 1000; // Höchstalter eines Entwurfs
+
+// Freigabe
+const berlinTimeZone = "Europe/Berlin"; // Zeitzone der Freigaben
+const releaseHour = 4; // Stunde der Freigabe in Berliner Zeit
+const weekdayNames = ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"]; // Wochentage im Kalenderkopf
+const releaseDateFormat = new Intl.DateTimeFormat("de-DE", { timeZone: berlinTimeZone, day: "2-digit", month: "2-digit", year: "numeric" }); // Format des Freigabetags
+
+// Verlag
+const maximumPublisherNameLength = 100; // Höchstlänge des Verlagsnamens
+const maximumPublisherUrlLength = 2000; // Höchstlänge des Links zu den Noten
+const publisherUrlPattern = /^https:\/\/([A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z][A-Za-z0-9-]*[A-Za-z0-9]([/?#][!-~]*)?$/; // Muster eines erlaubten Links mit Domain
+const urlSchemePattern = /^[a-z][a-z0-9+.-]*:/i; // Muster eines Schemas wie „https:“ am Anfang
+
+// Listen
+const viewerPreviewCount = 3; // Zahl der Instrumente vor dem Aufklappen
+const blockerPreviewCount = 5; // Zahl der offenen Punkte vor dem Aufklappen
+const recentUploadCount = 5; // Zahl der zuletzt hochgeladenen Songs in der Tabelle
+const uploadDateFormat = new Intl.DateTimeFormat("de-DE", { // Format des Upload-Zeitpunkts
+  timeZone: berlinTimeZone,
+  day: "2-digit",
+  month: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+});
+
+// Player
+const maximumDecodedPlaybacks = 3; // Höchstzahl dekodierter Playbacks im Speicher
+const startDelaySeconds = 0.05; // Vorlauf vor dem Start der Wiedergabe
+const underCountInVolume = 0.3; // Lautstärke des Playbacks unter dem Einzähler
+const volumeRampSeconds = 0.02; // Dauer des Übergangs auf volle Lautstärke
+
+const player = { // Zustand der Wiedergabe
+  path: null, // Pfad des gewählten Playbacks
+  position: 0, // Startposition in Millisekunden
+  countIn: null, // Einzähler vor dem Start mit Name, Pfad, Buchstabenposition und Versatz
+  isPlaying: false, // Merker für laufende Wiedergabe
+  isLoading: false, // Merker für laufendes Dekodieren der Audiodaten
+  startedAt: 0, // AudioContext-Zeit, ab der das Playback läuft
+  countInStartedAt: 0, // AudioContext-Zeit, ab der der Einzähler läuft
+  countInEndsAt: 0, // AudioContext-Zeit, zu der der Einzähler endet
+  sources: [], // Laufende Audio-Knoten
+  generation: 0, // Zähler, an dem veraltete Startversuche erkannt werden
+  animationFrame: null, // ID des angeforderten Animation-Frames
+};
+
+const decodedAudio = new Map(); // Dekodierte Audiodaten je Pfad, zuletzt benutzte am Ende
+const id3TextEncodings = ["latin1", "utf-16", "utf-16be", "utf-8"]; // Textkodierungen der ID3-Frames nach Kennbyte
+const mpegSampleRates = { 0: [11025, 12000, 8000], 2: [22050, 24000, 16000], 3: [44100, 48000, 32000] }; // Abtastraten je MPEG-Version und Index
+const jumpMarks = new Set(["D.S.", "D.C."]); // Sprungmarken, ab denen die Zeitleiste markiert wird
+
+const rehearsalMarkSymbols = { // CSS-Symbol je Buchstabe mit eigenem Zeichen
+  Coda: "coda",
+  "D.S.": "segno",
+  "D.C.": "da-capo",
+};
+
+// Fehler
+class SessionExpired extends Error {}
+
+// Hilfsfunktionen
+function createElement(tagName, properties = {}, ...children) {
+  const element = document.createElement(tagName);
+  for (const [propertyName, propertyValue] of Object.entries(properties)) {
+    if (propertyValue == null || propertyValue === false) continue;
+    if (propertyName === "class") element.className = propertyValue;
+    else if (propertyName === "style") element.style.cssText = propertyValue;
+    else if (propertyName.startsWith("on")) element.addEventListener(propertyName.slice(2), propertyValue);
+    else if (typeof propertyValue !== "string" && propertyName in element) element[propertyName] = propertyValue;
+    else element.setAttribute(propertyName, propertyValue === true ? "" : propertyValue);
   }
-  return false;
+  for (const child of children.flat(Infinity)) {
+    if (child == null || child === false) continue;
+    element.append(child instanceof Node ? child : document.createTextNode(String(child)));
+  }
+  return element;
 }
 
-const updateModeFolders = { sheetMusic: "Noten", playbacks: "Playbacks" };
-
-function inUpdateMode(path) {
-  const folder = ownValue(updateModeFolders, state.update?.mode);
-  return !folder || path === folder || path.startsWith(`${folder}/`);
+/** Gibt den eigenen Wert von [key] zurück, nie einen aus der Prototypkette */
+function getOwnValue(object, key) {
+  return Object.hasOwn(object, key) ? object[key] : undefined;
 }
 
-function activeFiles() {
-  return state.files.filter((entry) => !isExcluded(entry.path) && inUpdateMode(entry.path));
+/** Gibt den Dateinamen ohne Ordner zurück */
+function getBaseName(path) {
+  return path.split("/").pop();
 }
 
-function checkDirectories() {
-  if (!state.directories) return state.directories;
-  return new Set(
-    [...state.directories].filter(
-      (folder) =>
-        inUpdateMode(folder) &&
-        !state.files.some((entry) => entry.path.startsWith(`${folder}/`) && !isIgnoredName(basename(entry.path))),
+/** Formatiert Millisekunden als Minuten und Sekunden wie „3:07“ */
+function formatDuration(milliseconds) {
+  const totalSeconds = Math.round(milliseconds / 1000);
+  return `${Math.floor(totalSeconds / 60)}:${String(totalSeconds % 60).padStart(2, "0")}`;
+}
+
+function formatBytes(bytes) {
+  return bytes >= 1024 * 1024
+    ? `${(bytes / 1024 / 1024).toFixed(1).replace(".", ",")} MB`
+    : `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+
+/** Gibt die Anzahl mit Einzahl oder Mehrzahl zurück, z. B. „2 Playbacks“ */
+function formatCount(count, singular, pluralForm) {
+  return `${count} ${count === 1 ? singular : pluralForm}`;
+}
+
+/** Wandelt einen Zeitstempel vom Server in ein Date um, gekürzt auf Millisekunden */
+function parseServerTime(text) {
+  return new Date(text.replace(/(\.\d{3})\d+/, "$1"));
+}
+
+/** Prüft, ob zwei Namen ohne Rücksicht auf Groß- und Kleinschreibung gleich sind */
+function isSameName(left, right) {
+  return (left ?? "").toLowerCase() === (right ?? "").toLowerCase();
+}
+
+/** Baut den Schlüssel, unter dem eine bestätigte Warnung gespeichert wird */
+function buildWarningKey(message) {
+  return `${message.code}|${message.path}|${message.text}`;
+}
+
+/** Sortiert die Zeilen nach Dateinamen ohne Endung, in der Liste selbst */
+function sortByName(rows) {
+  const getStem = (path) => getBaseName(path).replace(/\.[^.]+$/, "");
+  return rows.sort((left, right) => getStem(left.path).localeCompare(getStem(right.path), "de"));
+}
+
+function getAudioContext() {
+  if (!sharedAudioContext) {
+    const AudioContextClass = window.AudioContext ?? window.webkitAudioContext;
+    sharedAudioContext = new AudioContextClass();
+  }
+  return sharedAudioContext;
+}
+
+function cacheInspection(entry, kind, compute) {
+  const key = `${kind}:${entry.original}:${entry.size}:${entry.file.lastModified}`;
+  if (!inspectionCache.has(key)) inspectionCache.set(key, compute());
+  return inspectionCache.get(key);
+}
+
+// Server
+/** Fragt die Session ab; ist sie abgelaufen, zeigt request() die Anmeldung */
+async function checkSession() {
+  if (isDemo || !isSignedIn) return;
+  await request("/api/session").catch(() => null);
+}
+
+async function request(path, options = {}) {
+  const response = await fetch(path, { credentials: "same-origin", ...options });
+  if (response.status === 401 && path !== "/api/login") {
+    renderLogin("Anmeldung abgelaufen. Bitte neu anmelden.");
+    throw new SessionExpired();
+  }
+  return response;
+}
+
+async function refreshReference() {
+  if (!canRefreshReference() || isReferenceRefreshRunning) return;
+  isReferenceRefreshRunning = true;
+  const reference = await loadReference().catch(() => null);
+  isReferenceRefreshRunning = false;
+  if (!reference || !canRefreshReference()) return;
+  if (JSON.stringify(reference) === JSON.stringify(state.reference)) return;
+  state.reference = reference;
+  if (state.checkResult) {
+    await runCheck();
+  } else {
+    render();
+  }
+}
+
+/** Prüft, ob die Nachschlagedaten jetzt neu geladen werden dürfen, also nicht während Prüfung oder Upload */
+function canRefreshReference() {
+  const status = state.upload?.status;
+  return !isDemo && isSignedIn && !state.isChecking && status !== "running" && status !== "done";
+}
+
+async function loadReference() {
+  if (isDemo) return structuredClone(demoReference);
+  const response = await request("/api/reference");
+  if (!response.ok) throw new Error("reference");
+  return response.json();
+}
+
+async function loadExistingSong(songId) {
+  if (isDemo) return structuredClone(demoExistingSong);
+  const response = await request(`/api/songs/${encodeURIComponent(songId)}`);
+  if (!response.ok) throw new Error("song");
+  return response.json();
+}
+
+function renderLogin(errorText = null) {
+  isSignedIn = false;
+  if (loginDialog?.open) {
+    loginDialog.querySelector(".form-error").textContent = errorText ?? "";
+    return;
+  }
+  if (!state.reference) render();
+  const passwordInput = createElement("input", {
+    id: "password",
+    type: "password",
+    autocomplete: "current-password",
+    autofocus: true,
+    required: true,
+  });
+  const errorBox = createElement("p", { class: "form-error", role: "alert" }, errorText ?? "");
+  const submitButton = createElement("button", { class: "button primary", type: "submit" }, "Anmelden");
+  const form = createElement(
+    "form",
+    {
+      class: "card login",
+      onsubmit: async (event) => {
+        event.preventDefault();
+        submitButton.disabled = true;
+        errorBox.textContent = "";
+        try {
+          const response = await request("/api/login", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ password: passwordInput.value }),
+          });
+          if (response.ok) {
+            dialog.close();
+            dialog.remove();
+            loginDialog = null;
+            await start();
+            return;
+          }
+          const errorCode = await readError(response);
+          errorBox.textContent = getOwnValue(loginErrors, errorCode) ?? "Anmeldung fehlgeschlagen.";
+        } catch {
+          errorBox.textContent = "Keine Verbindung zum Server.";
+        }
+        submitButton.disabled = false;
+        passwordInput.select();
+      },
+    },
+    createElement("p", { class: "brand-name muted" }, "Zamaric Upload"),
+    createElement("h1", { id: "login-title" }, "Anmelden"),
+    createElement("label", { for: "password" }, "Passwort"),
+    passwordInput,
+    errorBox,
+    submitButton,
+  );
+  const dialog = createElement(
+    "dialog",
+    { class: "login-dialog", "aria-labelledby": "login-title", oncancel: (event) => event.preventDefault() },
+    form,
+  );
+  loginDialog = dialog;
+  document.body.append(dialog);
+  dialog.showModal();
+  passwordInput.focus();
+}
+
+async function readError(response) {
+  try {
+    const body = await response.json();
+    return typeof body.error === "string" ? body.error : null;
+  } catch {
+    return null;
+  }
+}
+
+// Darstellung
+async function start() {
+  try {
+    state.reference = await loadReference();
+    isSignedIn = true;
+    if (state.checkResult && state.upload == null) {
+      await runCheck();
+    } else {
+      render();
+    }
+  } catch (error) {
+    if (error instanceof SessionExpired) return;
+    root.replaceChildren(
+      buildHeader(),
+      createElement(
+        "main",
+        { class: "shell narrow" },
+        createElement(
+          "section",
+          { class: "card" },
+          createElement("h1", {}, "Server nicht erreichbar"),
+          createElement("p", { class: "muted" }, "Kategorien und Instrumente nicht geladen."),
+          createElement("button", { class: "button primary", type: "button", onclick: start }, "Erneut versuchen"),
+        ),
+      ),
+    );
+  }
+}
+
+function render() {
+  const stepRenderers = [renderFolderStep, renderCategoryStep, renderSheetMusicStep, renderPlaybacksStep, renderOverviewStep];
+  if (!isStepAvailable(state.step)) state.step = isStepAvailable(1) ? 1 : 0;
+  while (isStepHidden(state.step)) state.step++;
+  const isBusy = state.isChecking && state.step >= 2;
+  const content = isBusy
+    ? [createElement("section", { class: "card busy" }, createElement("span", { class: "spinner", "aria-hidden": "true" }), createElement("p", { class: "hint", role: "status" }, "Prüfe Dateien …"))]
+    : stepRenderers[state.step]();
+  root.replaceChildren(buildHeader(true), createElement("main", { class: "shell" }, content));
+  layOutTimelines();
+  updatePlayer();
+  saveDraft();
+}
+
+function saveDraft() {
+  if (!state.songName || !state.checkResult || state.upload?.status === "done") return;
+  const draft = {
+    songName: state.songName,
+    categoryId: state.categoryId,
+    step: state.step,
+    renames: state.renames,
+    excluded: [...state.excludedPaths],
+    confirmed: [...state.confirmedWarnings],
+    settings: [...state.visibilityByPath].map(([path, visibility]) => [path, { mode: visibility.mode, ids: [...visibility.ids], source: visibility.source }]),
+    release: state.release,
+    publisher: state.publisher,
+    update: state.update ? { mode: state.update.mode, songId: state.update.songId } : null,
+    savedAt: Date.now(),
+  };
+  try {
+    localStorage.setItem(draftKey, JSON.stringify(draft));
+  } catch {}
+}
+
+function buildHeader(shouldShowSteps = false) {
+  const category = state.reference?.categories.find((entry) => entry.id === state.categoryId);
+  return createElement(
+    "header",
+    { class: "topbar" },
+    createElement(
+      "div",
+      { class: "topbar-inner" },
+      createElement(
+        "div",
+        { class: "brand" },
+        createElement("span", { class: "brand-name" }, "Zamaric Upload", isDemo ? createElement("span", { class: "tag" }, "Testmodus") : null),
+        shouldShowSteps && state.songName && state.step > 0
+          ? createElement("span", { class: "brand-context" }, state.songName, category && state.step > 1 ? ` · ${category.name}` : "")
+          : null,
+      ),
+      shouldShowSteps ? buildStepper() : null,
+      createElement("div", { class: "topbar-end" }, isDemo ? null : createElement("button", { class: "link", type: "button", onclick: logOut }, "Abmelden")),
     ),
   );
 }
 
-function isFolder(path) {
-  return state.files.some((entry) => entry.path.startsWith(`${path}/`));
-}
-
-function exclusionsFor(message) {
-  if (!message.path || message.severity !== "error") return [];
-  if (message.related) {
-    return [
-      { label: "Diese behalten", paths: [message.related] },
-      { label: "Andere behalten", paths: [message.path] },
-    ];
+async function logOut() {
+  try {
+    await fetch("/api/logout", { method: "POST", credentials: "same-origin" });
+  } finally {
+    renderLogin();
   }
-  if (
-    message.code === "unexpected_entry" ||
-    message.code === "unexpected_folder" ||
-    fileCodes.has(message.code) ||
-    textFileCodes.has(message.code) ||
-    message.code === "unused_count_in"
-  ) {
-    return [{ label: "Auslassen", paths: [message.path] }];
-  }
-  return [];
 }
 
-function excludePaths(paths) {
-  for (const path of paths) state.excluded.add(path);
-  runCheck();
-}
-
-function includePath(path) {
-  state.excluded.delete(path);
-  runCheck();
-}
-
-function exclusionButtons(message, small) {
-  return exclusionsFor(message).map((exclusion) =>
-    h("button", { class: `button${small ? " small" : ""}`, type: "button", onclick: () => excludePaths(exclusion.paths) }, exclusion.label),
+function buildStepper() {
+  return createElement(
+    "nav",
+    { class: "stepper", "aria-label": "Schritte" },
+    createElement(
+      "ol",
+      {},
+      steps.map((step, index) => {
+        if (isStepHidden(index)) return null;
+        const stepNumber = steps.slice(0, index + 1).filter((_, earlierIndex) => !isStepHidden(earlierIndex)).length;
+        let stepNote = null;
+        if (state.checkResult && (step.id === "sheetMusic" || step.id === "playbacks" || step.id === "overview")) {
+          const counts = countAreaMessages(step.id);
+          const errorCount = counts.errorCount + (step.id === "sheetMusic" ? listPublisherErrors().length : 0);
+          if (errorCount > 0) stepNote = createElement("span", { class: "step-note error" }, formatCount(errorCount, "Fehler", "Fehler"));
+          else if (counts.openWarningCount > 0) stepNote = createElement("span", { class: "step-note warning" }, formatCount(counts.openWarningCount, "Warnung", "Warnungen"));
+        }
+        const stepState = index < state.step ? "done" : index === state.step ? "current" : "upcoming";
+        return createElement(
+          "li",
+          { class: stepState },
+          createElement(
+            "button",
+            {
+              type: "button",
+              class: "step",
+              disabled: !isStepAvailable(index) || state.isChecking,
+              "aria-current": index === state.step ? "step" : null,
+              onclick: () => goToStep(index),
+            },
+            createElement("span", { class: "step-dot", "aria-hidden": "true" }, stepState === "done" ? "✓" : String(stepNumber)),
+            createElement("span", { class: "step-title" }, step.title),
+            stepNote,
+          ),
+        );
+      }),
+    ),
   );
 }
 
-const replaceableCodes = new Set([...textFileCodes, "invalid_file_content", "file_too_large"]);
+function buildPageTitle(title, subtitle, shouldShowReload = true) {
+  return createElement(
+    "div",
+    { class: "page-title" },
+    createElement("div", {}, createElement("h1", {}, title), subtitle ? createElement("p", { class: "muted" }, subtitle) : null),
+    shouldShowReload && state.checkResult ? buildReloadFolderButton() : null,
+  );
+}
 
-function pickFiles({ directory, accept }, onPicked) {
-  const input = h("input", {
-    type: "file",
-    class: "visually-hidden",
-    webkitdirectory: directory,
-    multiple: directory,
-    accept,
-    onchange: (event) => {
-      onPicked(event.target.files);
-      input.remove();
-    },
-  });
-  document.body.append(input);
-  input.click();
+/** Baut den Knopf, der den Song-Ordner neu einliest */
+function buildReloadFolderButton() {
+  return createElement("button", { class: "button small", type: "button", onclick: reloadFolder }, "Ordner neu einlesen");
 }
 
 function reloadFolder() {
-  pickFiles({ directory: true }, (fileList) => {
-    const selection = filesFromInput(fileList);
+  pickFiles({ shouldPickFolder: true }, (fileList) => {
+    const selection = readFileInput(fileList);
     if (!selection) return;
     if (selection.error) {
       window.alert(selection.error);
@@ -277,93 +619,364 @@ function reloadFolder() {
     }
     stopPlayer();
     state.files = selection.files;
-    state.directories = selection.directories;
+    state.folders = selection.folders;
     runCheck();
   });
 }
 
-function replaceFile(path) {
-  const extension = path.slice(path.lastIndexOf("."));
-  pickFiles({ directory: false, accept: extension }, (fileList) => {
-    const file = fileList[0];
-    if (!file) return;
-    stopPlayer();
-    state.files = state.files.map((entry) => (entry.path === path ? { path, size: file.size, file } : entry));
-    runCheck();
-  });
-}
-
-function replaceButton(message, small) {
-  if (message.severity !== "error" || !message.path || !replaceableCodes.has(message.code)) return null;
-  return h("button", { class: `button${small ? " small" : ""}`, type: "button", onclick: () => replaceFile(message.path) }, "Datei ersetzen");
-}
-
-function reloadFolderButton() {
-  return h("button", { class: "button small", type: "button", onclick: reloadFolder }, "Ordner neu einlesen");
-}
-
-function pageTitle(title, subtitle, reload = true) {
-  return h(
+function buildPageNavigation({ canGoBack = true, nextButton = null }) {
+  return createElement(
     "div",
-    { class: "page-title" },
-    h("div", {}, h("h1", {}, title), subtitle ? h("p", { class: "muted" }, subtitle) : null),
-    reload && state.result ? reloadFolderButton() : null,
+    { class: "page-nav" },
+    canGoBack && state.step > 0
+      ? createElement("button", { class: "button", type: "button", onclick: () => goToStep(state.step - 1) }, "Zurück")
+      : createElement("span"),
+    buildStepNote() ?? createElement("span"),
+    nextButton ?? createElement("span"),
   );
 }
 
-function rowGroup(rowPath, status, cells, columnCount) {
-  const messages = inlineMessages(rowPath);
-  return h(
-    "tbody",
-    { class: `row-group ${status}` },
-    cells,
-    messages ? h("tr", { class: "row-messages" }, h("td", { colspan: String(columnCount) }, messages)) : null,
+function buildStepNote() {
+  if (state.step === 0) return state.songName ? null : createElement("p", { class: "page-nav-note" }, "Ordner wählen");
+  if (state.step === 1) {
+    if (state.categoryId == null) return createElement("p", { class: "page-nav-note" }, "Kategorie wählen");
+    return findExistingSongInCategory() && !state.update ? createElement("p", { class: "page-nav-note" }, "Wählen, was aktualisiert wird") : null;
+  }
+  if (!state.checkResult) return null;
+  if (state.step === 2) return buildStatusNote(["sheetMusic"], [describePublisherErrors()]);
+  if (state.step === 3) return buildStatusNote(["playbacks"], [describeInvalidPlaybacks()]);
+  return buildStatusNote(
+    ["overview", "sheetMusic", "playbacks"],
+    [describePublisherErrors(), describeInvalidPlaybacks(), isReleaseDateValid() ? null : "Freigabe-Tag wählen"],
+    "Bereit zum Hochladen",
   );
 }
 
-function effectivePath(original) {
-  return Object.hasOwn(state.renames, original) ? state.renames[original] : original;
+function buildStatusNote(areas, extraNotes = [], readyText = "Alles erledigt") {
+  let errorCount = 0;
+  let warningCount = 0;
+  for (const area of areas) {
+    const counts = countAreaMessages(area);
+    errorCount += counts.errorCount;
+    warningCount += counts.openWarningCount;
+  }
+  const noteParts = [
+    errorCount > 0 ? formatCount(errorCount, "Fehler", "Fehler") : null,
+    warningCount > 0 ? `${formatCount(warningCount, "Warnung", "Warnungen")} offen` : null,
+    ...extraNotes,
+  ].filter(Boolean);
+  if (noteParts.length === 0) return createElement("p", { class: "page-nav-note ok" }, readyText);
+  return createElement("p", { class: `page-nav-note ${errorCount > 0 ? "error" : "warning"}` }, noteParts.join(" · "));
 }
 
-function messageArea(message) {
+/** Gibt den Hinweis auf Playbacks ohne gültige Sichtbarkeit zurück oder null */
+function describeInvalidPlaybacks() {
+  const invalidCount = state.checkResult?.playbacks.filter((playback) => !hasValidVisibility(playback)).length ?? 0;
+  return invalidCount > 0 ? `Instrument wählen bei ${formatCount(invalidCount, "Playback", "Playbacks")}` : null;
+}
+
+/** Gibt den Hinweis auf fehlerhafte Verlagsnoten zurück oder null */
+function describePublisherErrors() {
+  return listPublisherErrors().length > 0 ? "Verlagsnoten fehlerhaft" : null;
+}
+
+function buildNextButton(label = "Weiter") {
+  return createElement(
+    "button",
+    {
+      class: "button primary",
+      type: "button",
+      disabled: !isStepAvailable(state.step + 1) || state.isChecking,
+      onclick: () => goToStep(state.step + 1),
+    },
+    label,
+  );
+}
+
+// Schritte
+function isStepAvailable(index) {
+  if (index <= 0) return true;
+  if (index === 1) return state.songName != null;
+  return state.checkResult != null;
+}
+
+function goToStep(step) {
+  const direction = step < state.step ? -1 : 1;
+  while (isStepHidden(step)) step += direction;
+  if (step !== 3 && player.path) stopPlayer();
+  state.step = step;
+  render();
+  window.scrollTo({ top: 0 });
+  refreshReference();
+}
+
+/** Prüft, ob der Schritt [index] bei der gewählten Aktualisierungsart ausgeblendet ist */
+function isStepHidden(index) {
+  return (getOwnValue(hiddenStepsByUpdateMode, state.update?.mode) ?? []).includes(index);
+}
+
+// Ordner
+function selectFolder(selection, shouldAdvance = true) {
+  if (!selection) return;
+  if (selection.error) {
+    state.folderError = selection.error;
+    render();
+    return;
+  }
+  state.folderError = null;
+  state.songName = selection.songName;
+  state.files = selection.files;
+  state.folders = selection.folders;
+  resetCheckState();
+  inspectionCache.clear();
+  stopPlayer();
+  decodedAudio.clear();
+  if (shouldAdvance) goToStep(1);
+}
+
+function resetCheckState() {
+  state.renames = {};
+  state.checkResult = null;
+  state.confirmedWarnings = new Set();
+  state.cardIndexByArea = new Map();
+  state.release = { mode: "earliest", date: "", month: "" };
+  state.publisher = { name: "", url: "" };
+  state.update = null;
+  state.updateError = null;
+  state.sha256ByPath = new Map();
+  state.excludedPaths = new Set();
+  state.openPickerPaths = new Set();
+  state.listFilterByStep = new Map();
+  state.visibilityByPath = new Map();
+  state.upload = null;
+}
+
+function pickFiles({ shouldPickFolder, accept }, onPicked) {
+  const input = createElement("input", {
+    type: "file",
+    class: "visually-hidden",
+    webkitdirectory: shouldPickFolder,
+    multiple: shouldPickFolder,
+    accept,
+    onchange: (event) => {
+      onPicked(event.target.files);
+      input.remove();
+    },
+  });
+  document.body.append(input);
+  input.click();
+}
+
+function readFileInput(fileList) {
+  const files = [...fileList];
+  if (files.length === 0) return null;
+  const rootFolders = new Set(files.map((file) => file.webkitRelativePath.split("/")[0]));
+  if (rootFolders.size !== 1) return { error: "Genau einen Song-Ordner wählen." };
+  return {
+    songName: [...rootFolders][0].normalize("NFC"),
+    folders: null,
+    files: files.map((file) => ({
+      path: file.webkitRelativePath.split("/").slice(1).join("/").normalize("NFC"),
+      size: file.size,
+      file,
+    })),
+  };
+}
+
+/** Gibt die Dateien zurück, die nicht ausgelassen sind und zur gewählten Aktualisierungsart gehören */
+function listActiveFiles() {
+  return state.files.filter((entry) => !isExcluded(entry.path) && isInUpdateMode(entry.path));
+}
+
+function isExcluded(path) {
+  for (const excludedPath of state.excludedPaths) {
+    if (path === excludedPath || path.startsWith(`${excludedPath}/`)) return true;
+  }
+  return false;
+}
+
+/** Prüft, ob [path] im Ordner der gewählten Aktualisierungsart liegt; ohne Aktualisierung immer wahr */
+function isInUpdateMode(path) {
+  const folder = getOwnValue(updateModeFolders, state.update?.mode);
+  return !folder || path === folder || path.startsWith(`${folder}/`);
+}
+
+// Prüfung
+async function runCheck() {
+  if (!state.songName || state.categoryId == null) return;
+  state.isChecking = true;
+  state.checkError = null;
+  state.upload = null;
+  render();
+  let isReferenceLoaded = false;
+  try {
+    state.reference = await loadReference();
+    isReferenceLoaded = true;
+    state.checkResult = await checkSong({
+      songName: state.songName,
+      categoryId: state.categoryId,
+      files: listActiveFiles(),
+      folders: findEmptyFolders(),
+      renames: state.renames,
+      reference: state.reference,
+      inspector,
+      isUpdating: state.update != null,
+    });
+    state.sha256ByPath = state.update ? await computeSha256ByPath(state.checkResult) : new Map();
+    for (const playback of state.checkResult.playbacks) {
+      if (state.visibilityByPath.get(playback.path)?.source === "user") continue;
+      const existingPlayback = findExistingPlayback(playback.type);
+      const suggestedIds = playback.suggested_instrument_ids ?? [];
+      state.visibilityByPath.set(
+        playback.path,
+        existingPlayback
+          ? { mode: existingPlayback.instrument_mode, ids: new Set(existingPlayback.instrument_ids), source: "existing" }
+          : suggestedIds.length > 0
+            ? { mode: "only", ids: new Set(suggestedIds), source: "type" }
+            : { mode: "all", ids: new Set(), source: "default" },
+      );
+    }
+  } catch (error) {
+    if (error instanceof SessionExpired) return;
+    state.checkResult = null;
+    state.checkError = isReferenceLoaded ? "Prüfung unerwartet abgebrochen." : "Kategorien und Instrumente nicht geladen.";
+  } finally {
+    state.isChecking = false;
+  }
+  render();
+}
+
+function findEmptyFolders() {
+  if (!state.folders) return state.folders;
+  return new Set(
+    [...state.folders].filter(
+      (folder) =>
+        isInUpdateMode(folder) &&
+        !state.files.some((entry) => entry.path.startsWith(`${folder}/`) && !isIgnoredName(getBaseName(entry.path))),
+    ),
+  );
+}
+
+async function computeSha256ByPath(checkResult) {
+  const paths = [
+    ...checkResult.sheet_music.map((entry) => entry.path),
+    ...checkResult.playbacks.map((entry) => entry.path),
+    ...checkResult.count_ins.map((entry) => entry.path),
+  ];
+  const entries = paths.map((path) => state.files.find((candidate) => candidate.path === path)).filter(Boolean);
+  const sha256Values = await Promise.all(entries.map(computeSha256));
+  return new Map(entries.map((entry, index) => [entry.path, sha256Values[index]]));
+}
+
+function computeSha256(entry) {
+  return cacheInspection({ ...entry, original: entry.path }, "sha256", async () => {
+    const hasher = sha256.create();
+    for (let offset = 0; offset < entry.file.size; offset += sha256ChunkBytes) {
+      hasher.update(await entry.file.slice(offset, offset + sha256ChunkBytes).arrayBuffer());
+    }
+    return hasher.hex();
+  });
+}
+
+/** Prüft, ob für [playback] eine gültige Sichtbarkeit gewählt ist */
+function hasValidVisibility(playback) {
+  const visibility = state.visibilityByPath.get(playback.path);
+  return visibility && (visibility.mode === "all" || visibility.ids.size > 0);
+}
+
+function acceptSuggestions(messages) {
+  for (const message of messages) {
+    if (message.suggestion) state.renames[message.path] = message.suggestion;
+  }
+  runCheck();
+}
+
+/** Gibt den Pfad nach einer übernommenen Umbenennung zurück, sonst [originalPath] */
+function resolveRenamedPath(originalPath) {
+  return Object.hasOwn(state.renames, originalPath) ? state.renames[originalPath] : originalPath;
+}
+
+/** Lässt [paths] beim Hochladen aus und prüft neu */
+function excludePaths(paths) {
+  for (const path of paths) state.excludedPaths.add(path);
+  runCheck();
+}
+
+// Meldungen
+function countAreaMessages(area) {
+  const messages = listAreaMessages(area);
+  return {
+    errorCount: messages.filter((message) => message.severity === "error").length,
+    openWarningCount: messages.filter(
+      (message) => message.severity === "warning" && !state.confirmedWarnings.has(buildWarningKey(message)),
+    ).length,
+  };
+}
+
+/** Gibt die Meldungen zurück, deren Pfad in den Bereich [area] fällt (Noten, Playbacks, sonst Überblick) */
+function listAreaMessages(area) {
+  return (state.checkResult?.messages ?? []).filter((message) => findMessageArea(message) === area);
+}
+
+function findMessageArea(message) {
   if (!message.path) return "overview";
   if (message.path === "Noten" || message.path.startsWith("Noten/")) return "sheetMusic";
   if (message.path === "Playbacks" || message.path.startsWith("Playbacks/")) return "playbacks";
   return "overview";
 }
 
-function messagesFor(area) {
-  return (state.result?.messages ?? []).filter((message) => messageArea(message) === area);
-}
-
-function warningRank(message) {
-  const index = warningOrder.indexOf(message.code);
-  return index < 0 ? warningOrder.length : index;
-}
-
-function orderedMessages(messages) {
+function orderMessages(messages) {
   const errors = messages.filter((message) => message.severity === "error");
   const warnings = messages
     .filter((message) => message.severity === "warning")
     .map((message, index) => ({ message, index }))
-    .sort((left, right) => warningRank(left.message) - warningRank(right.message) || left.index - right.index)
+    .sort((left, right) => getWarningRank(left.message) - getWarningRank(right.message) || left.index - right.index)
     .map((entry) => entry.message);
   return [...errors, ...warnings];
 }
 
-function buildCards(messages) {
-  const ordered = orderedMessages(messages);
-  const counts = new Map();
-  for (const message of ordered) {
-    const key = `${message.severity}|${message.code}`;
-    counts.set(key, (counts.get(key) ?? 0) + 1);
+/** Gibt den Rang einer Warnung in warningOrder zurück, unbekannte Codes zuletzt */
+function getWarningRank(message) {
+  const index = warningOrder.indexOf(message.code);
+  return index < 0 ? warningOrder.length : index;
+}
+
+function listExclusions(message) {
+  if (!message.path || message.severity !== "error") return [];
+  if (message.related) {
+    return [
+      { label: "Diese behalten", paths: [message.related] },
+      { label: "Andere behalten", paths: [message.path] },
+    ];
   }
+  if (
+    message.code === "unexpected_entry" ||
+    message.code === "unexpected_folder" ||
+    fileCodes.has(message.code) ||
+    timestampFileCodes.has(message.code) ||
+    message.code === "unused_count_in"
+  ) {
+    return [{ label: "Auslassen", paths: [message.path] }];
+  }
+  return [];
+}
+
+// Kartenstapel
+/** Baut die Karte „Allgemein“ mit dem Kartenstapel der Meldungen, ohne Meldungen null */
+function buildMessagesBlock(area, messages) {
+  if (messages.length === 0) return null;
+  return createElement("section", { class: "card" }, createElement("h2", {}, "Allgemein"), buildCardStack(area, buildCards(messages)));
+}
+
+function buildCards(messages) {
+  const orderedMessages = orderMessages(messages);
+  const countByGroupKey = countGroupKeys(orderedMessages);
   const cards = [];
   const groups = new Map();
-  for (const message of ordered) {
-    const key = `${message.severity}|${message.code}`;
-    const groupable = message.severity === "error" || groupableWarnings.has(message.code);
-    if (groupable && counts.get(key) >= groupMinimum) {
+  for (const message of orderedMessages) {
+    const key = buildGroupKey(message);
+    const isGroupable = message.severity === "error" || groupableWarnings.has(message.code);
+    if (isGroupable && countByGroupKey.get(key) >= minimumGroupSize) {
       if (!groups.has(key)) {
         const group = { severity: message.severity, code: message.code, messages: [] };
         groups.set(key, group);
@@ -377,291 +990,755 @@ function buildCards(messages) {
   return cards;
 }
 
-function cardDone(card) {
-  return card.severity === "warning" && card.messages.every((message) => state.confirmed.has(warningKey(message)));
-}
-
-function messagesForPath(path) {
-  return (state.result?.messages ?? []).filter((message) => message.path === path);
-}
-
-function areaStatus(area) {
-  const messages = messagesFor(area);
-  return {
-    errors: messages.filter((message) => message.severity === "error").length,
-    openWarnings: messages.filter(
-      (message) => message.severity === "warning" && !state.confirmed.has(warningKey(message)),
-    ).length,
-  };
-}
-
-async function request(path, options = {}) {
-  const response = await fetch(path, { credentials: "same-origin", ...options });
-  if (response.status === 401 && path !== "/api/login") {
-    renderLogin("Anmeldung abgelaufen. Bitte neu anmelden.");
-    throw new SessionExpired();
+function countGroupKeys(orderedMessages) {
+  const countByGroupKey = new Map();
+  for (const message of orderedMessages) {
+    const key = buildGroupKey(message);
+    countByGroupKey.set(key, (countByGroupKey.get(key) ?? 0) + 1);
   }
-  return response;
+  return countByGroupKey;
 }
 
-async function checkSession() {
-  if (demo || !signedIn) return;
-  await request("/api/session").catch(() => null);
+/** Baut den Schlüssel aus Schwere und Code, nach dem gleiche Meldungen gruppiert werden */
+function buildGroupKey(message) {
+  return `${message.severity}|${message.code}`;
 }
 
-function referenceRefreshAllowed() {
-  const status = state.upload?.status;
-  return !demo && signedIn && !state.checking && status !== "running" && status !== "done";
-}
-
-async function refreshReference() {
-  if (!referenceRefreshAllowed() || referenceRefreshRunning) return;
-  referenceRefreshRunning = true;
-  const reference = await loadReference().catch(() => null);
-  referenceRefreshRunning = false;
-  if (!reference || !referenceRefreshAllowed()) return;
-  if (JSON.stringify(reference) === JSON.stringify(state.reference)) return;
-  state.reference = reference;
-  if (state.result) {
-    await runCheck();
-  } else {
-    render();
-  }
-}
-
-async function readError(response) {
-  try {
-    const body = await response.json();
-    return typeof body.error === "string" ? body.error : null;
-  } catch {
-    return null;
-  }
-}
-
-async function loadReference() {
-  if (demo) return structuredClone(demoReference);
-  const response = await request("/api/reference");
-  if (!response.ok) throw new Error("reference");
-  return response.json();
-}
-
-async function loadExistingSong(songId) {
-  if (demo) return structuredClone(demoExistingSong);
-  const response = await request(`/api/songs/${encodeURIComponent(songId)}`);
-  if (!response.ok) throw new Error("song");
-  return response.json();
-}
-
-const hashChunkBytes = 8 * 1024 * 1024;
-
-function fileHash(entry) {
-  return cached({ ...entry, original: entry.path }, "sha256", async () => {
-    const hasher = sha256.create();
-    for (let offset = 0; offset < entry.file.size; offset += hashChunkBytes) {
-      hasher.update(await entry.file.slice(offset, offset + hashChunkBytes).arrayBuffer());
-    }
-    return hasher.hex();
-  });
-}
-
-async function hashUpdateFiles(result) {
-  const paths = [
-    ...result.sheet_music.map((entry) => entry.path),
-    ...result.playbacks.map((entry) => entry.path),
-    ...result.count_ins.map((entry) => entry.path),
-  ];
-  const entries = paths.map((path) => state.files.find((candidate) => candidate.path === path)).filter(Boolean);
-  const hashes = await Promise.all(entries.map(fileHash));
-  return new Map(entries.map((entry, index) => [entry.path, hashes[index]]));
-}
-
-function audioContext() {
-  if (!sharedAudioContext) {
-    const Context = window.AudioContext ?? window.webkitAudioContext;
-    sharedAudioContext = new Context();
-  }
-  return sharedAudioContext;
-}
-
-function cached(entry, kind, compute) {
-  const key = `${kind}:${entry.original}:${entry.size}:${entry.file.lastModified}`;
-  if (!inspectionCache.has(key)) inspectionCache.set(key, compute());
-  return inspectionCache.get(key);
-}
-
-const inspect = {
-  pdf: (entry) =>
-    cached(entry, "pdf", async () => {
-      const decoder = new TextDecoder("windows-1252");
-      const head = new Uint8Array(await entry.file.slice(0, 4).arrayBuffer());
-      const tail = new Uint8Array(await entry.file.slice(-1024).arrayBuffer());
-      return decoder.decode(head) === "%PDF" && decoder.decode(tail).includes("%%EOF");
-    }),
-  audio: (entry) =>
-    cached(entry, "audio", async () => {
-      const buffer = await entry.file.arrayBuffer();
-      const head = new Uint8Array(buffer.slice(0, 3));
-      const id3 = head[0] === 0x49 && head[1] === 0x44 && head[2] === 0x33;
-      const frameSync = head[0] === 0xff && (head[1] & 0xe0) === 0xe0;
-      if (!id3 && !frameSync) return null;
-      try {
-        const decoded = await audioContext().decodeAudioData(buffer);
-        return Math.round(decoded.duration * 1000);
-      } catch {
-        return null;
-      }
-    }),
-  text: (entry) =>
-    cached(entry, "text", async () => {
-      try {
-        return new TextDecoder("utf-8", { fatal: true }).decode(await entry.file.arrayBuffer());
-      } catch {
-        return null;
-      }
-    }),
-};
-
-function filesFromInput(fileList) {
-  const files = [...fileList];
-  if (files.length === 0) return null;
-  const roots = new Set(files.map((file) => file.webkitRelativePath.split("/")[0]));
-  if (roots.size !== 1) return { error: "Genau einen Song-Ordner wählen." };
-  return {
-    songName: [...roots][0].normalize("NFC"),
-    directories: null,
-    files: files.map((file) => ({
-      path: file.webkitRelativePath.split("/").slice(1).join("/").normalize("NFC"),
-      size: file.size,
-      file,
-    })),
-  };
-}
-
-function readEntries(reader) {
-  return new Promise((resolve, reject) => reader.readEntries(resolve, reject));
-}
-
-function entryFile(entry) {
-  return new Promise((resolve, reject) => entry.file(resolve, reject));
-}
-
-async function filesFromDirectoryEntry(directoryEntry) {
-  const files = [];
-  const directories = new Set();
-  const walk = async (entry, prefix) => {
-    const reader = entry.createReader();
-    let batch;
-    do {
-      batch = await readEntries(reader);
-      for (const child of batch) {
-        const path = prefix ? `${prefix}/${child.name}` : child.name;
-        if (child.isDirectory) {
-          directories.add(path.normalize("NFC"));
-          await walk(child, path);
-        } else {
-          const file = await entryFile(child);
-          files.push({ path: path.normalize("NFC"), size: file.size, file });
-        }
-      }
-    } while (batch.length > 0);
-  };
-  await walk(directoryEntry, "");
-  return { songName: directoryEntry.name.normalize("NFC"), directories, files };
-}
-
-const draftKey = "zamaric-upload-draft";
-const draftMaximumAge = 7 * 24 * 60 * 60 * 1000;
-
-function saveDraft() {
-  if (!state.songName || !state.result || state.upload?.status === "done") return;
-  const draft = {
-    songName: state.songName,
-    categoryId: state.categoryId,
-    step: state.step,
-    renames: state.renames,
-    excluded: [...state.excluded],
-    confirmed: [...state.confirmed],
-    settings: [...state.settings].map(([path, settings]) => [path, { mode: settings.mode, ids: [...settings.ids], source: settings.source }]),
-    release: state.release,
-    publisher: state.publisher,
-    update: state.update ? { mode: state.update.mode, songId: state.update.songId } : null,
-    savedAt: Date.now(),
-  };
-  try {
-    localStorage.setItem(draftKey, JSON.stringify(draft));
-  } catch {}
-}
-
-function readDraft() {
-  try {
-    const draft = JSON.parse(localStorage.getItem(draftKey));
-    if (!draft || Date.now() - draft.savedAt > draftMaximumAge) return null;
-    return draft;
-  } catch {
-    return null;
-  }
-}
-
-function clearDraft() {
-  try {
-    localStorage.removeItem(draftKey);
-  } catch {}
-}
-
-function resumeDraft(draft) {
-  pickFiles({ directory: true }, (fileList) => {
-    const selection = filesFromInput(fileList);
-    if (!selection) return;
-    if (selection.error || selection.songName !== draft.songName) {
-      state.folderError = selection.error ?? `Falscher Ordner: „${draft.songName}“ erwartet, „${selection.songName}“ gewählt.`;
-      render();
-      return;
-    }
-    selectFolder(selection, false);
-    state.categoryId = draft.categoryId;
-    state.renames = draft.renames ?? {};
-    state.excluded = new Set(draft.excluded ?? []);
-    state.confirmed = new Set(draft.confirmed ?? []);
-    state.settings = new Map(
-      (draft.settings ?? []).map(([path, settings]) => [path, { mode: settings.mode, ids: new Set(settings.ids), source: settings.source }]),
+function buildCardStack(area, cards) {
+  const index = Math.min(state.cardIndexByArea.get(area) ?? 0, cards.length - 1);
+  state.cardIndexByArea.set(area, index);
+  const motion = state.cardMotion;
+  state.cardMotion = null;
+  const openCount = cards.filter((card) => !isCardDone(card)).length;
+  if (openCount === 0) {
+    return createElement(
+      "div",
+      { class: "stack-done" },
+      createElement("p", { class: "all-good" }, "Alles erledigt"),
+      createElement("button", { class: "link", type: "button", onclick: () => moveCard(area, cards, 0, "back") }, "Bestätigte ansehen"),
     );
-    state.release = draft.release ?? state.release;
-    state.publisher = { name: draft.publisher?.name ?? "", url: draft.publisher?.url ?? "" };
-    const existing = draft.update ? loadExistingSong(draft.update.songId) : Promise.resolve(null);
-    existing
-      .then((song) => {
-        if (song) state.update = { mode: draft.update.mode, songId: draft.update.songId, existing: song };
-        return runCheck();
-      })
-      .then(
-        () => {
-          if (state.result) goTo(stepAvailable(draft.step) ? draft.step : 2);
+  }
+  const behindCount = Math.min(2, cards.length - index - 1);
+  return createElement(
+    "div",
+    {
+      class: "stack",
+      onkeydown: (event) => {
+        if (event.target.closest("input, details")) return;
+        if (event.key === "ArrowRight" && index < cards.length - 1) moveCard(area, cards, index + 1, "forward");
+        if (event.key === "ArrowLeft" && index > 0) moveCard(area, cards, index - 1, "back");
+      },
+    },
+    createElement("div", { class: `stack-pile behind-${behindCount}` }, buildStackCard(area, cards, index, motion, openCount)),
+  );
+}
+
+function moveCard(area, cards, targetIndex, motion) {
+  state.cardIndexByArea.set(area, Math.max(0, Math.min(cards.length - 1, targetIndex)));
+  state.cardMotion = motion;
+  render();
+  root.querySelector(".stack-card [data-primary]")?.focus();
+}
+
+/** Prüft, ob [card] eine Warnung ist, deren Meldungen alle bestätigt sind */
+function isCardDone(card) {
+  return card.severity === "warning" && card.messages.every((message) => state.confirmedWarnings.has(buildWarningKey(message)));
+}
+
+function buildStackCard(area, cards, index, motion, openCount) {
+  const card = cards[index];
+  const isDone = isCardDone(card);
+  const isGroup = card.messages.length > 1;
+  const firstMessage = card.messages[0];
+  const messagesWithSuggestion = card.messages.filter((message) => message.suggestion);
+  const severityLabel = card.severity === "error" ? "Fehler" : "Warnung";
+
+  let primaryButton = null;
+  if (messagesWithSuggestion.length > 0) {
+    primaryButton = createElement(
+      "button",
+      {
+        class: "button primary",
+        type: "button",
+        "data-primary": true,
+        title: isGroup ? null : getBaseName(firstMessage.suggestion),
+        onclick: () => acceptSuggestions(messagesWithSuggestion),
+      },
+      isGroup ? `Alle ${messagesWithSuggestion.length} übernehmen` : firstMessage.suggestion_label ? `→ ${firstMessage.suggestion_label}` : "Übernehmen",
+    );
+  }
+  let exclusionButtons = null;
+  if (isGroup) {
+    const exclusions = card.messages.map(listExclusions);
+    if (exclusions.every((exclusionOptions) => exclusionOptions.length === 1)) {
+      const paths = [...new Set(exclusions.flatMap((exclusionOptions) => exclusionOptions[0].paths))];
+      exclusionButtons = createElement("button", { class: "button", type: "button", onclick: () => excludePaths(paths) }, `Alle ${paths.length} auslassen`);
+    }
+  } else {
+    exclusionButtons = [buildExclusionButtons(firstMessage, false), buildReplaceButton(firstMessage, false)];
+  }
+  let confirmButton = null;
+  if (card.severity === "warning") {
+    confirmButton = isDone
+      ? createElement("button", { class: "button", type: "button", onclick: () => unconfirmCard(card) }, "Rückgängig")
+      : createElement(
+          "button",
+          { class: primaryButton ? "button" : "button primary", type: "button", "data-primary": primaryButton ? null : true, onclick: () => confirmCard(area, cards, index) },
+          isGroup ? `Alle ${card.messages.length} so lassen` : "So lassen",
+        );
+  }
+
+  return createElement(
+    "article",
+    { class: `stack-card ${card.severity}${isDone ? " done" : ""}${motion ? ` enter-${motion}` : ""}`, tabindex: "-1" },
+    createElement(
+      "header",
+      { class: "stack-card-head" },
+      createElement("span", { class: `stack-severity ${card.severity}` }, isDone ? `${severityLabel} · bestätigt` : severityLabel),
+      createElement("span", { class: "muted" }, `${index + 1}/${cards.length} · ${openCount} offen`),
+    ),
+    isGroup
+      ? [
+          createElement("h3", { class: "stack-title" }, getOwnValue(groupTitles, card.code) ?? firstMessage.text, createElement("span", { class: "count" }, String(card.messages.length))),
+          createElement(
+            "details",
+            { class: "stack-group" },
+            createElement("summary", {}, "Dateien anzeigen"),
+            createElement("ul", { class: "messages" }, card.messages.map((message) => buildMessageRow(message, { shouldShowPath: true }))),
+          ),
+        ]
+      : [
+          createElement("h3", { class: "stack-title" }, firstMessage.text),
+          firstMessage.path
+            ? createElement("p", { class: "path muted" }, getBaseName(firstMessage.path), firstMessage.line ? ` · Z. ${firstMessage.line}` : "")
+            : null,
+        ],
+    createElement(
+      "footer",
+      { class: "stack-card-actions" },
+      createElement(
+        "button",
+        { class: "arrow-button", type: "button", "aria-label": "Vorherige", disabled: index === 0, onclick: () => moveCard(area, cards, index - 1, "back") },
+        "‹",
+      ),
+      createElement("span", { class: "stack-card-main" }, primaryButton, confirmButton, exclusionButtons),
+      createElement(
+        "button",
+        {
+          class: "arrow-button",
+          type: "button",
+          "aria-label": "Nächste",
+          disabled: index === cards.length - 1,
+          "data-primary": !primaryButton && !confirmButton ? true : null,
+          onclick: () => moveCard(area, cards, index + 1, "forward"),
         },
-        (error) => {
-          if (error instanceof SessionExpired) return;
-          state.updateError = "Song nicht geladen. Auf der Seite Kategorie erneut wählen.";
-          goTo(1);
-        },
-      );
+        "›",
+      ),
+    ),
+  );
+}
+
+/** Bestätigt alle Warnungen der Karte [index] und springt zur nächsten offenen */
+function confirmCard(area, cards, index) {
+  for (const message of cards[index].messages) state.confirmedWarnings.add(buildWarningKey(message));
+  moveCard(area, cards, findNextOpenIndex(cards, index), "forward");
+}
+
+function findNextOpenIndex(cards, startIndex) {
+  for (let offset = 1; offset <= cards.length; offset++) {
+    const index = (startIndex + offset) % cards.length;
+    if (!isCardDone(cards[index])) return index;
+  }
+  return startIndex;
+}
+
+/** Nimmt die Bestätigung aller Warnungen von [card] zurück */
+function unconfirmCard(card) {
+  for (const message of card.messages) state.confirmedWarnings.delete(buildWarningKey(message));
+  render();
+}
+
+// Meldungszeilen
+function buildMessageRow(message, { rowPath = null, shouldShowPath = false } = {}) {
+  const isConfirmed = message.severity === "warning" && state.confirmedWarnings.has(buildWarningKey(message));
+  const isFromTimestampFile = rowPath && message.path !== rowPath;
+  const locationText = [isFromTimestampFile ? "TXT" : null, message.line ? `Z. ${message.line}` : null].filter(Boolean).join(" · ");
+  return createElement(
+    "li",
+    { class: `message ${message.severity}${isConfirmed ? " done" : ""}` },
+    createElement("span", { class: "message-icon", "aria-hidden": "true" }, isConfirmed ? "✓" : message.severity === "warning" ? "!" : "×"),
+    createElement(
+      "div",
+      { class: "message-body" },
+      createElement("p", { class: "message-text" }, locationText ? createElement("span", { class: "message-where" }, locationText) : null, message.text),
+      shouldShowPath && message.path ? createElement("p", { class: "path muted" }, getBaseName(message.path)) : null,
+    ),
+    createElement(
+      "div",
+      { class: "message-actions" },
+      buildSuggestionButton(message),
+      buildExclusionButtons(message, true),
+      buildReplaceButton(message, true),
+      buildConfirmButton(message),
+    ),
+  );
+}
+
+function buildSuggestionButton(message) {
+  if (!message.suggestion) return null;
+  return createElement(
+    "button",
+    { class: "button small suggestion", type: "button", title: getBaseName(message.suggestion), onclick: () => acceptSuggestions([message]) },
+    message.suggestion_label ? `→ ${message.suggestion_label}` : "Übernehmen",
+  );
+}
+
+function buildConfirmButton(message) {
+  if (message.severity !== "warning") return null;
+  const key = buildWarningKey(message);
+  const isConfirmed = state.confirmedWarnings.has(key);
+  return createElement(
+    "button",
+    {
+      class: isConfirmed ? "button small quiet" : "button small",
+      type: "button",
+      onclick: () => {
+        if (isConfirmed) state.confirmedWarnings.delete(key);
+        else state.confirmedWarnings.add(key);
+        render();
+      },
+    },
+    isConfirmed ? "Rückgängig" : "So lassen",
+  );
+}
+
+/** Baut je Möglichkeit, Pfade aus [message] auszulassen, einen Knopf; klein bei [isSmall] */
+function buildExclusionButtons(message, isSmall) {
+  return listExclusions(message).map((exclusion) =>
+    createElement("button", { class: `button${isSmall ? " small" : ""}`, type: "button", onclick: () => excludePaths(exclusion.paths) }, exclusion.label),
+  );
+}
+
+/** Baut den Knopf zum Ersetzen einer fehlerhaften Datei, sonst null; klein bei [isSmall] */
+function buildReplaceButton(message, isSmall) {
+  if (message.severity !== "error" || !message.path || !replaceableCodes.has(message.code)) return null;
+  return createElement("button", { class: `button${isSmall ? " small" : ""}`, type: "button", onclick: () => replaceFile(message.path) }, "Datei ersetzen");
+}
+
+function replaceFile(path) {
+  const extension = path.slice(path.lastIndexOf("."));
+  pickFiles({ shouldPickFolder: false, accept: extension }, (fileList) => {
+    const file = fileList[0];
+    if (!file) return;
+    stopPlayer();
+    state.files = state.files.map((entry) => (entry.path === path ? { path, size: file.size, file } : entry));
+    runCheck();
   });
 }
 
-function draftCard() {
+// Dateilisten
+function buildFilterBar(rows) {
+  const counts = {
+    all: rows.length,
+    error: rows.filter((row) => row.status === "error").length,
+    warning: rows.filter((row) => row.status === "warning").length,
+  };
+  const currentFilter = state.listFilterByStep.get(state.step) ?? "all";
+  if (counts.error === 0 && counts.warning === 0 && currentFilter === "all") return null;
+  return createElement(
+    "div",
+    { class: "filter", role: "group", "aria-label": "Dateien filtern" },
+    [
+      ["all", "Alle"],
+      ["error", "Fehler"],
+      ["warning", "Warnungen"],
+    ].map(([filterValue, label]) =>
+      createElement(
+        "button",
+        {
+          type: "button",
+          class: `filter-option ${filterValue}`,
+          "aria-pressed": String(currentFilter === filterValue),
+          disabled: counts[filterValue] === 0 && currentFilter !== filterValue,
+          onclick: () => {
+            state.listFilterByStep.set(state.step, filterValue);
+            render();
+          },
+        },
+        label,
+        createElement("span", { class: "filter-count" }, String(counts[filterValue])),
+      ),
+    ),
+  );
+}
+
+/** Gibt die Zeilen zurück, die zum gewählten Filter des Schritts passen */
+function filterRows(rows) {
+  const currentFilter = state.listFilterByStep.get(state.step) ?? "all";
+  return currentFilter === "all" ? rows : rows.filter((row) => row.status === currentFilter);
+}
+
+function buildFilterEmptyNote(rows) {
+  if (rows.length > 0 || (state.listFilterByStep.get(state.step) ?? "all") === "all") return null;
+  return createElement(
+    "p",
+    { class: "filter-empty muted" },
+    "Keine Dateien in diesem Filter. ",
+    createElement(
+      "button",
+      {
+        class: "link",
+        type: "button",
+        onclick: () => {
+          state.listFilterByStep.set(state.step, "all");
+          render();
+        },
+      },
+      "Alle zeigen",
+    ),
+  );
+}
+
+function buildBulkBar(rowPaths) {
+  const messages = rowPaths.flatMap(listRowMessages);
+  const messagesWithSuggestion = messages.filter((message) => message.suggestion);
+  const minorWarnings = messages.filter(
+    (message) => message.severity === "warning" && groupableWarnings.has(message.code) && !state.confirmedWarnings.has(buildWarningKey(message)),
+  );
+  if (messagesWithSuggestion.length < 2 && minorWarnings.length < 2) return null;
+  return createElement(
+    "div",
+    { class: "actions" },
+    messagesWithSuggestion.length > 1
+      ? createElement("button", { class: "button small", type: "button", onclick: () => acceptSuggestions(messagesWithSuggestion) }, `Alle ${messagesWithSuggestion.length} Vorschläge übernehmen`)
+      : null,
+    minorWarnings.length > 1
+      ? createElement(
+          "button",
+          {
+            class: "button small",
+            type: "button",
+            onclick: () => {
+              for (const message of minorWarnings) state.confirmedWarnings.add(buildWarningKey(message));
+              render();
+            },
+          },
+          `Alle ${minorWarnings.length} kleinen Warnungen so lassen`,
+        )
+      : null,
+  );
+}
+
+function buildRowGroup(rowPath, status, cells, columnCount) {
+  const messageList = buildInlineMessages(rowPath);
+  return createElement(
+    "tbody",
+    { class: `row-group ${status}` },
+    cells,
+    messageList ? createElement("tr", { class: "row-messages" }, createElement("td", { colspan: String(columnCount) }, messageList)) : null,
+  );
+}
+
+function buildInlineMessages(rowPath) {
+  const messages = orderMessages(listRowMessages(rowPath));
+  if (messages.length === 0) return null;
+  return createElement("ul", { class: "messages inline-messages" }, messages.map((message) => buildMessageRow(message, { rowPath })));
+}
+
+/** Gibt die Meldungen zur Datei [rowPath] und zu ihrer Timestamp-Datei zurück */
+function listRowMessages(rowPath) {
+  const timestampPath = findPairedTimestampPath(rowPath);
+  return (state.checkResult?.messages ?? []).filter((message) => message.path === rowPath || (timestampPath && message.path === timestampPath));
+}
+
+/** Gibt den Pfad der Timestamp-Datei zur MP3 [audioPath] zurück oder null */
+function findPairedTimestampPath(audioPath) {
+  return state.checkResult?.timestamp_pairs.find((pair) => pair.audio_path === audioPath)?.timestamps_path ?? null;
+}
+
+/** Gibt die Meldungen von [area] zurück, die nicht schon unter einer Dateizeile stehen */
+function listStackMessages(area) {
+  return listAreaMessages(area).filter((message) => !findInlineRowPath(message));
+}
+
+function findInlineRowPath(message) {
+  if (!message.path) return null;
+  const timestampPair = state.checkResult?.timestamp_pairs.find((candidate) => candidate.timestamps_path === message.path);
+  if (timestampPair) return timestampPair.audio_path;
+  return listRowPaths().includes(message.path) ? message.path : null;
+}
+
+function listRowPaths() {
+  const visibleFiles = listActiveFiles().filter((entry) => !isIgnoredName(getBaseName(entry.path)));
+  return visibleFiles
+    .filter((entry) => {
+      const segments = entry.path.split("/");
+      return segments[0] === "Noten" || (segments[0] === "Playbacks" && segments.length === 2) || (segments[1] === "Einzaehler" && segments.length === 3);
+    })
+    .map((entry) => entry.path);
+}
+
+function getFileStatus(path) {
+  const messages = [
+    ...listRowMessages(path),
+    ...(state.checkResult?.messages ?? []).filter((message) => message.path && path.startsWith(`${message.path}/`)),
+  ];
+  if (messages.some((message) => message.severity === "error")) return "error";
+  if (messages.some((message) => message.severity === "warning" && !state.confirmedWarnings.has(buildWarningKey(message)))) return "warning";
+  return "ok";
+}
+
+function buildStatusIcon(status) {
+  const labels = { error: "Fehler", warning: "Warnung", ok: "In Ordnung" };
+  const symbols = { error: "×", warning: "!", ok: "✓" };
+  return createElement("span", { class: `status-icon ${status}`, title: labels[status], "aria-label": labels[status] }, symbols[status]);
+}
+
+function buildFileName(originalPath) {
+  const correctedPath = resolveRenamedPath(originalPath);
+  if (correctedPath === originalPath) return createElement("span", { class: "path" }, buildNameLabel(getBaseName(originalPath)));
+  return createElement(
+    "span",
+    { class: "file-name" },
+    createElement("span", { class: "path" }, buildNameLabel(getBaseName(correctedPath))),
+    createElement(
+      "span",
+      { class: "renamed" },
+      "statt ",
+      getBaseName(originalPath),
+      " · ",
+      createElement("button", { class: "link", type: "button", onclick: () => undoRename(originalPath) }, "rückgängig"),
+    ),
+  );
+}
+
+function buildNameLabel(name) {
+  const prefix = `${state.songName} - `;
+  if (!state.songName || !name.startsWith(prefix) || name.length === prefix.length) return name;
+  return [createElement("span", { class: "name-prefix" }, prefix), name.slice(prefix.length)];
+}
+
+/** Nimmt die Umbenennung von [originalPath] zurück und prüft neu */
+function undoRename(originalPath) {
+  delete state.renames[originalPath];
+  runCheck();
+}
+
+// Änderungen
+function buildChangeTag(change) {
+  if (!state.update || !change) return null;
+  return createElement(
+    "span",
+    { class: `tag change ${change.status}`, title: change.reasons.length > 0 ? `Geändert: ${change.reasons.join(", ")}` : null },
+    changeLabels[change.status],
+    change.status === "changed" && change.reasons.length > 0 ? `: ${change.reasons.join(", ")}` : "",
+  );
+}
+
+function summarizeChanges(uploadEntries, describeChange, fileCount) {
+  const totals = countChanges(uploadEntries, describeChange);
+  const summaryParts = [
+    totals.new > 0 ? `${totals.new} neu` : null,
+    totals.changed > 0 ? `${totals.changed} geändert` : null,
+    totals.unchanged > 0 ? `${totals.unchanged} unverändert` : null,
+  ].filter(Boolean);
+  const skippedCount = fileCount - uploadEntries.length;
+  if (skippedCount > 0) summaryParts.push(`${skippedCount} fehlerhaft`);
+  return summaryParts.length > 0 ? summaryParts.join(" · ") : "Keine Dateien";
+}
+
+function countChanges(uploadEntries, describeChange) {
+  const totals = { new: 0, changed: 0, unchanged: 0 };
+  for (const uploadEntry of uploadEntries) totals[describeChange(uploadEntry).status]++;
+  return totals;
+}
+
+function hasUpdateChanges() {
+  const checkResult = state.checkResult;
+  const hasChanged = (uploadEntries, describeChange) => uploadEntries.some((uploadEntry) => describeChange(uploadEntry).status !== "unchanged");
+  return (
+    hasPublisherChanged() ||
+    hasChanged(checkResult.sheet_music, describeSheetMusicChange) ||
+    hasChanged(checkResult.playbacks, describePlaybackChange) ||
+    hasChanged(checkResult.count_ins, describeCountInChange)
+  );
+}
+
+function hasPublisherChanged() {
+  const existingSong = state.update?.existingSong;
+  if (!existingSong) return false;
+  return (checkPublisherName().name ?? null) !== (existingSong.publisher_name ?? null) || (checkPublisherUrl().url ?? null) !== (existingSong.publisher_url ?? null);
+}
+
+function describePlaybackChange(playback) {
+  const existingPlayback = findExistingPlayback(playback.type);
+  if (!existingPlayback) return { status: "new", reasons: [], hasFileChanged: true };
+  const reasons = [];
+  const hasFileChanged = state.sha256ByPath.get(playback.path) !== existingPlayback.sha256;
+  if (hasFileChanged) reasons.push("MP3");
+  if (!hasSameRehearsalMarks(playback.letters, existingPlayback.letters)) reasons.push("Buchstaben");
+  const visibility = state.visibilityByPath.get(playback.path);
+  if (visibility && !hasSameVisibility(visibility, existingPlayback)) reasons.push("Sichtbar für");
+  if (playback.type !== existingPlayback.type) reasons.push("Schreibweise");
+  return { status: reasons.length > 0 ? "changed" : "unchanged", reasons, hasFileChanged };
+}
+
+/** Gibt das bestehende Playback mit der Variante [variant] zurück oder null */
+function findExistingPlayback(variant) {
+  return state.update?.existingSong.playbacks.find((playback) => isSameName(playback.type, variant)) ?? null;
+}
+
+function hasSameRehearsalMarks(left, right) {
+  return (
+    left.length === right.length &&
+    left.every(
+      (rehearsalMark, index) =>
+        rehearsalMark.name === right[index].name &&
+        rehearsalMark.position_ms === right[index].position_ms &&
+        isSameName(rehearsalMark.count_in, right[index].count_in),
+    )
+  );
+}
+
+function hasSameVisibility(visibility, existingPlayback) {
+  if (visibility.mode !== existingPlayback.instrument_mode) return false;
+  const selectedIds = [...visibility.ids].sort((left, right) => left - right);
+  const existingIds = [...existingPlayback.instrument_ids].sort((left, right) => left - right);
+  return selectedIds.length === existingIds.length && selectedIds.every((id, index) => id === existingIds[index]);
+}
+
+function describeSheetMusicChange(sheetMusic) {
+  const existingSheetMusic = findExistingSheetMusic(sheetMusic);
+  if (!existingSheetMusic) return { status: "new", reasons: [] };
+  return state.sha256ByPath.get(sheetMusic.path) !== existingSheetMusic.sha256 ? { status: "changed", reasons: ["PDF"] } : { status: "unchanged", reasons: [] };
+}
+
+/** Gibt die bestehenden Noten mit gleicher Stimme und gleichem Level zurück oder null */
+function findExistingSheetMusic(sheetMusic) {
+  return state.update?.existingSong.sheet_music.find((existingSheetMusic) => existingSheetMusic.part_id === sheetMusic.part_id && existingSheetMusic.level_id === sheetMusic.level_id) ?? null;
+}
+
+function describeCountInChange(countIn) {
+  const existingCountIn = findExistingCountIn(countIn.name);
+  if (!existingCountIn) return { status: "new", reasons: [] };
+  const reasons = [];
+  if (state.sha256ByPath.get(countIn.path) !== existingCountIn.sha256) reasons.push("MP3");
+  if (countIn.name !== existingCountIn.name) reasons.push("Schreibweise");
+  return { status: reasons.length > 0 ? "changed" : "unchanged", reasons };
+}
+
+/** Gibt den bestehenden Einzähler mit dem Namen [name] zurück oder null */
+function findExistingCountIn(name) {
+  return state.update?.existingSong.count_ins.find((countIn) => isSameName(countIn.name, name)) ?? null;
+}
+
+function listKeptExisting(kind) {
+  const existingSong = state.update?.existingSong;
+  const checkResult = state.checkResult;
+  if (!existingSong || !checkResult) return [];
+  if (kind === "sheetMusic") {
+    if (state.update.mode === "playbacks") return [];
+    return existingSong.sheet_music.filter((existingSheetMusic) => !checkResult.sheet_music.some((checkedSheetMusic) => checkedSheetMusic.part_id === existingSheetMusic.part_id && checkedSheetMusic.level_id === existingSheetMusic.level_id));
+  }
+  if (state.update.mode === "sheetMusic") return [];
+  if (kind === "playbacks") return existingSong.playbacks.filter((existingPlayback) => !checkResult.playbacks.some((checkedPlayback) => isSameName(checkedPlayback.type, existingPlayback.type)));
+  return existingSong.count_ins.filter((existingCountIn) => !checkResult.count_ins.some((checkedCountIn) => isSameName(checkedCountIn.name, existingCountIn.name)));
+}
+
+function buildKeptCard(title, names) {
+  if (names.length === 0) return null;
+  return createElement(
+    "section",
+    { class: "card kept" },
+    createElement("h2", {}, title, createElement("span", { class: "count" }, String(names.length))),
+    createElement("p", { class: "muted small" }, names.join(", ")),
+  );
+}
+
+// Freigabe
+/** Prüft, ob die gewählte Freigabe frühestmöglich ist oder nicht vor dem frühesten Tag liegt */
+function isReleaseDateValid() {
+  return state.release.mode === "earliest" || (state.release.date !== "" && state.release.date >= findEarliestReleaseDay());
+}
+
+/** Gibt den ersten Freigabetag zurück, dessen Freigabe mindestens 24 Stunden nach [uploadedAt] liegt */
+function findEarliestReleaseDay(uploadedAt = new Date()) {
+  return findReleaseDayAtOrAfter(new Date(uploadedAt.getTime() + 24 * 60 * 60 * 1000));
+}
+
+function findReleaseDayAtOrAfter(earliestMoment) {
+  const berlinDate = splitBerlinDate(earliestMoment);
+  const sameDay = formatDay(berlinDate.year, berlinDate.month, berlinDate.day);
+  if (createBerlinDate(sameDay, releaseHour) >= earliestMoment) return sameDay;
+  return formatDay(berlinDate.year, berlinDate.month, berlinDate.day + 1);
+}
+
+function splitBerlinDate(date) {
+  const dateParts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: berlinTimeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(date);
+  const readPart = (partType) => Number(dateParts.find((datePart) => datePart.type === partType).value);
+  return { year: readPart("year"), month: readPart("month"), day: readPart("day"), hour: readPart("hour"), minute: readPart("minute") };
+}
+
+/** Formatiert einen Kalendertag als „JJJJ-MM-TT“; Überläufe wie Tag 32 rollen in den nächsten Monat */
+function formatDay(year, month, day) {
+  const date = new Date(Date.UTC(year, month - 1, day));
+  return date.toISOString().slice(0, 10);
+}
+
+function createBerlinDate(day, hour) {
+  const [year, month, dayOfMonth] = day.split("-").map(Number);
+  const guessedTime = Date.UTC(year, month - 1, dayOfMonth, hour);
+  const berlinDate = splitBerlinDate(new Date(guessedTime));
+  const shownTime = Date.UTC(berlinDate.year, berlinDate.month - 1, berlinDate.day, berlinDate.hour, berlinDate.minute);
+  return new Date(guessedTime - (shownTime - guessedTime));
+}
+
+function formatReleaseMoment(moment) {
+  const berlinDate = splitBerlinDate(moment);
+  if (berlinDate.hour === releaseHour && berlinDate.minute === 0) return formatReleaseDay(formatDay(berlinDate.year, berlinDate.month, berlinDate.day));
+  const text = new Intl.DateTimeFormat("de-DE", {
+    timeZone: berlinTimeZone,
+    weekday: "short",
+    day: "2-digit",
+    month: "2-digit",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  }).format(moment);
+  return `${text} Uhr`;
+}
+
+function formatReleaseDay(day) {
+  const text = new Intl.DateTimeFormat("de-DE", {
+    timeZone: berlinTimeZone,
+    weekday: "short",
+    day: "2-digit",
+    month: "2-digit",
+    year: "numeric",
+  }).format(createBerlinDate(day, releaseHour));
+  return `${text} um ${releaseHour} Uhr`;
+}
+
+/** Prüft, ob der bestehende Song beim Aktualisieren noch auf seine Freigabe wartet */
+function isSongPendingRelease() {
+  return state.update != null && parseServerTime(state.update.existingSong.release_at) > new Date();
+}
+
+// Verlag
+/** Gibt die Fehlertexte zu Verlagsname und Link zurück */
+function listPublisherErrors() {
+  return [checkPublisherName().error, checkPublisherUrl().error].filter(Boolean);
+}
+
+function checkPublisherName() {
+  const text = state.publisher.name.normalize("NFC").replace(/\s+/g, " ").trim();
+  if (text === "") return { name: null };
+  if (hasInvisibleCharacter(text)) return { error: "Unsichtbares Zeichen im Verlagsnamen" };
+  if (text.length > maximumPublisherNameLength) return { error: `Verlagsname länger als ${maximumPublisherNameLength} Zeichen` };
+  return { name: text };
+}
+
+function checkPublisherUrl() {
+  const text = state.publisher.url.trim();
+  if (text === "") return { url: null };
+  let url;
+  try {
+    url = new URL(urlSchemePattern.test(text) ? text : `https://${text}`);
+  } catch {
+    return { error: "Kein gültiger Link" };
+  }
+  if (url.protocol !== "https:") return { error: "Nur Links mit https:// erlaubt" };
+  if (url.username || url.password) return { error: "Link mit „…@“ vor der Domain nicht erlaubt" };
+  if (url.port) return { error: "Link mit Port nicht erlaubt" };
+  if (url.href.length > maximumPublisherUrlLength) return { error: `Link länger als ${maximumPublisherUrlLength} Zeichen` };
+  if (!publisherUrlPattern.test(url.href)) return { error: "Link braucht eine Domain wie verlag.de" };
+  return { url: url.href, host: url.hostname };
+}
+
+/** Baut einen Knopf, der [url] in einem neuen Tab öffnet */
+function buildPublisherLink(url, label) {
+  return createElement("a", { class: "button small", href: url, target: "_blank", rel: "noopener noreferrer" }, label);
+}
+
+// Schritt Ordner
+function renderFolderStep() {
+  const input = createElement("input", {
+    type: "file",
+    class: "visually-hidden",
+    id: "folder",
+    webkitdirectory: true,
+    multiple: true,
+    onchange: (event) => selectFolder(readFileInput(event.target.files)),
+  });
+  const dropZone = createElement(
+    "label",
+    {
+      class: "dropzone",
+      for: "folder",
+      ondragover: (event) => {
+        event.preventDefault();
+        dropZone.classList.add("active");
+      },
+      ondragleave: () => dropZone.classList.remove("active"),
+      ondrop: (event) => {
+        event.preventDefault();
+        dropZone.classList.remove("active");
+        const entries = [...event.dataTransfer.items]
+          .map((transferItem) => transferItem.webkitGetAsEntry?.())
+          .filter(Boolean);
+        if (entries.length !== 1 || !entries[0].isDirectory) {
+          selectFolder({ error: "Genau einen Song-Ordner hierher ziehen." });
+          return;
+        }
+        readFolderEntry(entries[0]).then(selectFolder, () =>
+          selectFolder({ error: "Ordner nicht lesbar." }),
+        );
+      },
+    },
+    state.songName
+      ? [
+          createElement("span", { class: "dropzone-title" }, state.songName),
+          createElement("span", { class: "folder-summary" }, summarizeFolder()),
+          createElement("span", { class: "muted" }, "Anderen Ordner hierher ziehen oder klicken"),
+        ]
+      : [createElement("span", { class: "dropzone-title" }, "Song-Ordner hierher ziehen"), createElement("span", { class: "muted" }, "oder klicken")],
+  );
+  if (state.songName) dropZone.classList.add("chosen");
+  return [
+    buildDraftCard(),
+    buildPageTitle("Song-Ordner wählen", "Ein Ordner pro Song, darin „Noten“ und „Playbacks“.", false),
+    dropZone,
+    input,
+    state.folderError ? createElement("p", { class: "form-error", role: "alert" }, state.folderError) : null,
+    buildPageNavigation({ nextButton: buildNextButton() }),
+    buildRecentUploadsCard(),
+  ];
+}
+
+function buildDraftCard() {
   const draft = readDraft();
   if (!draft || state.songName) return null;
   const category = state.reference?.categories.find((entry) => entry.id === draft.categoryId);
-  const savedAt = new Intl.DateTimeFormat("de-DE", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }).format(new Date(draft.savedAt));
-  return h(
+  const savedAtText = new Intl.DateTimeFormat("de-DE", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }).format(new Date(draft.savedAt));
+  return createElement(
     "section",
     { class: "card draft" },
-    h("h2", {}, "Angefangener Upload"),
-    h("p", {}, h("strong", {}, draft.songName), category ? ` · ${category.name}` : "", h("span", { class: "muted" }, ` · ${savedAt} Uhr`)),
-    h("p", { class: "muted small" }, "Zum Fortsetzen den Ordner erneut wählen."),
-    h(
+    createElement("h2", {}, "Angefangener Upload"),
+    createElement("p", {}, createElement("strong", {}, draft.songName), category ? ` · ${category.name}` : "", createElement("span", { class: "muted" }, ` · ${savedAtText} Uhr`)),
+    createElement("p", { class: "muted small" }, "Zum Fortsetzen den Ordner erneut wählen."),
+    createElement(
       "div",
       { class: "actions" },
-      h("button", { class: "button primary", type: "button", onclick: () => resumeDraft(draft) }, "Fortsetzen"),
-      h(
+      createElement("button", { class: "button primary", type: "button", onclick: () => resumeDraft(draft) }, "Fortsetzen"),
+      createElement(
         "button",
         {
           class: "button",
@@ -677,1237 +1754,168 @@ function draftCard() {
   );
 }
 
-const hiddenStepsByUpdateMode = { sheetMusic: [3], playbacks: [2] };
-
-function stepHidden(index) {
-  return (ownValue(hiddenStepsByUpdateMode, state.update?.mode) ?? []).includes(index);
-}
-
-function goTo(step) {
-  const direction = step < state.step ? -1 : 1;
-  while (stepHidden(step)) step += direction;
-  if (step !== 3 && player.path) stopPlayer();
-  state.step = step;
-  render();
-  window.scrollTo({ top: 0 });
-  refreshReference();
-}
-
-function stepAvailable(index) {
-  if (index <= 0) return true;
-  if (index === 1) return state.songName != null;
-  return state.result != null;
-}
-
-function selectFolder(selection, advance = true) {
-  if (!selection) return;
-  if (selection.error) {
-    state.folderError = selection.error;
-    render();
-    return;
-  }
-  state.folderError = null;
-  state.songName = selection.songName;
-  state.files = selection.files;
-  state.directories = selection.directories;
-  state.renames = {};
-  state.result = null;
-  state.confirmed = new Set();
-  state.cardIndex = new Map();
-  state.release = { mode: "earliest", date: "", month: "" };
-  state.publisher = { name: "", url: "" };
-  state.update = null;
-  state.updateError = null;
-  state.hashes = new Map();
-  state.excluded = new Set();
-  state.openPickers = new Set();
-  state.listFilter = new Map();
-  state.settings = new Map();
-  state.upload = null;
-  inspectionCache.clear();
-  stopPlayer();
-  decodedAudio.clear();
-  if (advance) goTo(1);
-}
-
-async function runCheck() {
-  if (!state.songName || state.categoryId == null) return;
-  state.checking = true;
-  state.checkError = null;
-  state.upload = null;
-  render();
-  let referenceLoaded = false;
+function readDraft() {
   try {
-    state.reference = await loadReference();
-    referenceLoaded = true;
-    state.result = await checkSong({
-      songName: state.songName,
-      categoryId: state.categoryId,
-      files: activeFiles(),
-      directories: checkDirectories(),
-      renames: state.renames,
-      reference: state.reference,
-      inspect,
-      updating: state.update != null,
-    });
-    state.hashes = state.update ? await hashUpdateFiles(state.result) : new Map();
-    for (const playback of state.result.playbacks) {
-      if (state.settings.get(playback.path)?.source === "user") continue;
-      const existing = existingPlayback(playback.type);
-      const suggested = playback.suggested_instrument_ids ?? [];
-      state.settings.set(
-        playback.path,
-        existing
-          ? { mode: existing.instrument_mode, ids: new Set(existing.instrument_ids), source: "existing" }
-          : suggested.length > 0
-            ? { mode: "only", ids: new Set(suggested), source: "type" }
-            : { mode: "all", ids: new Set(), source: "default" },
-      );
-    }
-  } catch (error) {
-    if (error instanceof SessionExpired) return;
-    state.result = null;
-    state.checkError = referenceLoaded ? "Prüfung unerwartet abgebrochen." : "Kategorien und Instrumente nicht geladen.";
-  } finally {
-    state.checking = false;
-  }
-  render();
-}
-
-function acceptSuggestions(messages) {
-  for (const message of messages) {
-    if (message.suggestion) state.renames[message.path] = message.suggestion;
-  }
-  runCheck();
-}
-
-function undoRename(original) {
-  delete state.renames[original];
-  runCheck();
-}
-
-function playbackSettingsValid(playback) {
-  const settings = state.settings.get(playback.path);
-  return settings && (settings.mode === "all" || settings.ids.size > 0);
-}
-
-function sameName(left, right) {
-  return (left ?? "").toLowerCase() === (right ?? "").toLowerCase();
-}
-
-function existingPlayback(type) {
-  return state.update?.existing.playbacks.find((playback) => sameName(playback.type, type)) ?? null;
-}
-
-function existingSheet(sheet) {
-  return state.update?.existing.sheet_music.find((entry) => entry.part_id === sheet.part_id && entry.level_id === sheet.level_id) ?? null;
-}
-
-function existingCountIn(name) {
-  return state.update?.existing.count_ins.find((countIn) => sameName(countIn.name, name)) ?? null;
-}
-
-function sameLetters(left, right) {
-  return (
-    left.length === right.length &&
-    left.every(
-      (letter, index) =>
-        letter.name === right[index].name && letter.position_ms === right[index].position_ms && sameName(letter.count_in, right[index].count_in),
-    )
-  );
-}
-
-function sameVisibility(settings, existing) {
-  if (settings.mode !== existing.instrument_mode) return false;
-  const ids = [...settings.ids].sort((left, right) => left - right);
-  const existingIds = [...existing.instrument_ids].sort((left, right) => left - right);
-  return ids.length === existingIds.length && ids.every((id, index) => id === existingIds[index]);
-}
-
-function playbackChange(playback) {
-  const existing = existingPlayback(playback.type);
-  if (!existing) return { status: "new", reasons: [], fileChanged: true };
-  const reasons = [];
-  const fileChanged = state.hashes.get(playback.path) !== existing.sha256;
-  if (fileChanged) reasons.push("MP3");
-  if (!sameLetters(playback.letters, existing.letters)) reasons.push("Buchstaben");
-  const settings = state.settings.get(playback.path);
-  if (settings && !sameVisibility(settings, existing)) reasons.push("Sichtbar für");
-  if (playback.type !== existing.type) reasons.push("Schreibweise");
-  return { status: reasons.length > 0 ? "changed" : "unchanged", reasons, fileChanged };
-}
-
-function sheetChange(sheet) {
-  const existing = existingSheet(sheet);
-  if (!existing) return { status: "new", reasons: [] };
-  return state.hashes.get(sheet.path) !== existing.sha256 ? { status: "changed", reasons: ["PDF"] } : { status: "unchanged", reasons: [] };
-}
-
-function countInChange(countIn) {
-  const existing = existingCountIn(countIn.name);
-  if (!existing) return { status: "new", reasons: [] };
-  const reasons = [];
-  if (state.hashes.get(countIn.path) !== existing.sha256) reasons.push("MP3");
-  if (countIn.name !== existing.name) reasons.push("Schreibweise");
-  return { status: reasons.length > 0 ? "changed" : "unchanged", reasons };
-}
-
-const changeLabels = { new: "neu", changed: "geändert", unchanged: "unverändert" };
-
-function changeTag(change) {
-  if (!state.update || !change) return null;
-  return h(
-    "span",
-    { class: `tag change ${change.status}`, title: change.reasons.length > 0 ? `Geändert: ${change.reasons.join(", ")}` : null },
-    changeLabels[change.status],
-    change.status === "changed" && change.reasons.length > 0 ? `: ${change.reasons.join(", ")}` : "",
-  );
-}
-
-function countChanges(items, change) {
-  const totals = { new: 0, changed: 0, unchanged: 0 };
-  for (const item of items) totals[change(item).status]++;
-  return totals;
-}
-
-function publisherChanged() {
-  const existing = state.update?.existing;
-  if (!existing) return false;
-  return (publisherName().value ?? null) !== (existing.publisher_name ?? null) || (publisherUrl().value ?? null) !== (existing.publisher_url ?? null);
-}
-
-function updateHasChanges() {
-  const result = state.result;
-  const changed = (items, change) => items.some((item) => change(item).status !== "unchanged");
-  return (
-    publisherChanged() ||
-    changed(result.sheet_music, sheetChange) ||
-    changed(result.playbacks, playbackChange) ||
-    changed(result.count_ins, countInChange)
-  );
-}
-
-function keptExisting(kind) {
-  const existing = state.update?.existing;
-  const result = state.result;
-  if (!existing || !result) return [];
-  if (kind === "sheetMusic") {
-    if (state.update.mode === "playbacks") return [];
-    return existing.sheet_music.filter((entry) => !result.sheet_music.some((sheet) => sheet.part_id === entry.part_id && sheet.level_id === entry.level_id));
-  }
-  if (state.update.mode === "sheetMusic") return [];
-  if (kind === "playbacks") return existing.playbacks.filter((entry) => !result.playbacks.some((playback) => sameName(playback.type, entry.type)));
-  return existing.count_ins.filter((entry) => !result.count_ins.some((countIn) => sameName(countIn.name, entry.name)));
-}
-
-function changeSubtitle(items, change, fileCount) {
-  const totals = countChanges(items, change);
-  const parts = [
-    totals.new > 0 ? `${totals.new} neu` : null,
-    totals.changed > 0 ? `${totals.changed} geändert` : null,
-    totals.unchanged > 0 ? `${totals.unchanged} unverändert` : null,
-  ].filter(Boolean);
-  const skipped = fileCount - items.length;
-  if (skipped > 0) parts.push(`${skipped} fehlerhaft`);
-  return parts.length > 0 ? parts.join(" · ") : "Keine Dateien";
-}
-
-function keptCard(title, names) {
-  if (names.length === 0) return null;
-  return h(
-    "section",
-    { class: "card kept" },
-    h("h2", {}, title, h("span", { class: "count" }, String(names.length))),
-    h("p", { class: "muted small" }, names.join(", ")),
-  );
-}
-
-function songWaitingForRelease() {
-  return state.update != null && parseTimestamp(state.update.existing.release_at) > new Date();
-}
-
-function blockingReasons() {
-  const result = state.result;
-  if (!result) return [{ text: "Noch nicht geprüft", step: 1 }];
-  const reasons = [];
-  for (const [area, step, title] of [
-    ["sheetMusic", 2, "Noten"],
-    ["playbacks", 3, "Playbacks"],
-    ["overview", 4, "Allgemein"],
-  ]) {
-    const status = areaStatus(area);
-    if (status.errors > 0) reasons.push({ text: `${title}: ${plural(status.errors, "Fehler", "Fehler")}`, step });
-    if (status.openWarnings > 0) reasons.push({ text: `${title}: ${plural(status.openWarnings, "Warnung", "Warnungen")} offen`, step });
-  }
-  const invalidPlaybacks = result.playbacks.filter((playback) => !playbackSettingsValid(playback)).length;
-  if (invalidPlaybacks > 0) {
-    reasons.push({ text: `Instrument wählen bei ${plural(invalidPlaybacks, "Playback", "Playbacks")}`, step: 3 });
-  }
-  for (const problem of publisherProblems()) {
-    reasons.push({ text: `Verlagsnoten: ${problem}`, step: 2 });
-  }
-  if (!releaseDateValid()) {
-    reasons.push({ text: "Freigabe: Tag wählen", step: 4 });
-  }
-  if (state.update) {
-    if (!updateHasChanges()) reasons.push({ text: "Keine Änderungen", step: 0 });
-  } else if (result.playbacks.length === 0 && result.sheet_music.length === 0) {
-    reasons.push({ text: "Nichts zum Hochladen", step: 0 });
-  }
-  return reasons;
-}
-
-const berlinZone = "Europe/Berlin";
-const releaseHour = 4;
-
-function berlinParts(date) {
-  const parts = new Intl.DateTimeFormat("en-CA", {
-    timeZone: berlinZone,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    hourCycle: "h23",
-  }).formatToParts(date);
-  const value = (type) => Number(parts.find((part) => part.type === type).value);
-  return { year: value("year"), month: value("month"), day: value("day"), hour: value("hour"), minute: value("minute") };
-}
-
-function dayString(year, month, day) {
-  const date = new Date(Date.UTC(year, month - 1, day));
-  return date.toISOString().slice(0, 10);
-}
-
-function berlinTime(day, hour) {
-  const [year, month, date] = day.split("-").map(Number);
-  const guess = Date.UTC(year, month - 1, date, hour);
-  const parts = berlinParts(new Date(guess));
-  const shown = Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute);
-  return new Date(guess - (shown - guess));
-}
-
-function earliestReleaseDay(uploadedAt = new Date()) {
-  return releaseDayAtOrAfter(new Date(uploadedAt.getTime() + 24 * 60 * 60 * 1000));
-}
-
-function releaseDayAtOrAfter(earliest) {
-  const parts = berlinParts(earliest);
-  const sameDay = dayString(parts.year, parts.month, parts.day);
-  if (berlinTime(sameDay, releaseHour) >= earliest) return sameDay;
-  return dayString(parts.year, parts.month, parts.day + 1);
-}
-
-function formatReleaseDay(day) {
-  const text = new Intl.DateTimeFormat("de-DE", {
-    timeZone: berlinZone,
-    weekday: "short",
-    day: "2-digit",
-    month: "2-digit",
-    year: "numeric",
-  }).format(berlinTime(day, releaseHour));
-  return `${text} um ${releaseHour} Uhr`;
-}
-
-function releaseDay() {
-  return state.release.mode === "date" ? state.release.date : earliestReleaseDay();
-}
-
-function releaseDateValid() {
-  return state.release.mode === "earliest" || (state.release.date !== "" && state.release.date >= earliestReleaseDay());
-}
-
-const maximumPublisherNameLength = 100;
-const maximumPublisherUrlLength = 2000;
-const publisherUrlPattern = /^https:\/\/([A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z][A-Za-z0-9-]*[A-Za-z0-9]([/?#][!-~]*)?$/;
-const urlSchemePattern = /^[a-z][a-z0-9+.-]*:/i;
-
-function publisherName() {
-  const text = state.publisher.name.normalize("NFC").replace(/\s+/g, " ").trim();
-  if (text === "") return { value: null };
-  if (hasInvisible(text)) return { error: "Unsichtbares Zeichen im Verlagsnamen" };
-  if (text.length > maximumPublisherNameLength) return { error: `Verlagsname länger als ${maximumPublisherNameLength} Zeichen` };
-  return { value: text };
-}
-
-function publisherUrl() {
-  const text = state.publisher.url.trim();
-  if (text === "") return { value: null };
-  let url;
-  try {
-    url = new URL(urlSchemePattern.test(text) ? text : `https://${text}`);
+    const draft = JSON.parse(localStorage.getItem(draftKey));
+    if (!draft || Date.now() - draft.savedAt > draftMaximumAgeMilliseconds) return null;
+    return draft;
   } catch {
-    return { error: "Kein gültiger Link" };
+    return null;
   }
-  if (url.protocol !== "https:") return { error: "Nur Links mit https:// erlaubt" };
-  if (url.username || url.password) return { error: "Link mit „…@“ vor der Domain nicht erlaubt" };
-  if (url.port) return { error: "Link mit Port nicht erlaubt" };
-  if (url.href.length > maximumPublisherUrlLength) return { error: `Link länger als ${maximumPublisherUrlLength} Zeichen` };
-  if (!publisherUrlPattern.test(url.href)) return { error: "Link braucht eine Domain wie verlag.de" };
-  return { value: url.href, host: url.hostname };
 }
 
-function publisherProblems() {
-  return [publisherName().error, publisherUrl().error].filter(Boolean);
-}
-
-function buildUpdateManifest() {
-  const result = state.result;
-  const changed = (change) => (item) => change(item).status !== "unchanged";
-  return {
-    song_id: state.update.songId,
-    release_at: state.release.mode === "date" && !songWaitingForRelease() ? berlinTime(state.release.date, releaseHour).toISOString() : null,
-    publisher_name: publisherName().value ?? null,
-    publisher_url: publisherUrl().value ?? null,
-    count_ins: result.count_ins.filter(changed(countInChange)).map(({ path, name, duration_ms }) => ({ path, name, duration_ms })),
-    playbacks: result.playbacks.filter(changed(playbackChange)).map((playback) => {
-      const settings = state.settings.get(playback.path);
-      return {
-        path: playbackChange(playback).fileChanged ? playback.path : null,
-        type: playback.type,
-        duration_ms: playback.duration_ms,
-        instrument_mode: settings.mode,
-        instrument_ids: settings.mode === "all" ? [] : [...settings.ids].sort((left, right) => left - right),
-        letters: playback.letters,
-      };
-    }),
-    sheet_music: result.sheet_music.filter(changed(sheetChange)).map(({ path, part_id, level_id }) => ({ path, part_id, level_id })),
-  };
-}
-
-function buildManifest() {
-  if (state.update) return buildUpdateManifest();
-  const result = state.result;
-  return {
-    category_id: state.categoryId,
-    song_name: result.song_name,
-    release_at: state.release.mode === "date" ? berlinTime(state.release.date, releaseHour).toISOString() : null,
-    publisher_name: publisherName().value ?? null,
-    publisher_url: publisherUrl().value ?? null,
-    count_ins: result.count_ins.map(({ path, name, duration_ms }) => ({ path, name, duration_ms })),
-    playbacks: result.playbacks.map((playback) => {
-      const settings = state.settings.get(playback.path);
-      return {
-        path: playback.path,
-        type: playback.type,
-        duration_ms: playback.duration_ms,
-        instrument_mode: settings.mode,
-        instrument_ids: settings.mode === "all" ? [] : [...settings.ids].sort((left, right) => left - right),
-        letters: playback.letters,
-      };
-    }),
-    sheet_music: result.sheet_music.map(({ path, part_id, level_id }) => ({ path, part_id, level_id })),
-  };
-}
-
-function manifestPaths(manifest) {
-  return [
-    ...manifest.count_ins.map((entry) => entry.path),
-    ...manifest.playbacks.map((entry) => entry.path),
-    ...manifest.sheet_music.map((entry) => entry.path),
-  ].filter(Boolean);
-}
-
-function startUpload() {
-  const manifest = buildManifest();
-  const paths = manifestPaths(manifest);
-  if (demo) {
-    state.upload = { status: "demo", manifest, paths };
-    render();
-    return;
-  }
-  const filesByPath = new Map(state.files.map((entry) => [entry.path, entry.file]));
-  const form = new FormData();
-  form.append("manifest", JSON.stringify(manifest));
-  form.append("paths", JSON.stringify(paths));
-  for (const path of paths) form.append("files", filesByPath.get(path), basename(path));
-
-  state.upload = { status: "running", progress: 0 };
-  render();
-
-  const updating = state.update != null;
-  const xhr = new XMLHttpRequest();
-  xhr.open("POST", updating ? "/api/update" : "/api/upload");
-  xhr.upload.addEventListener("progress", (event) => {
-    if (!event.lengthComputable) return;
-    state.upload.progress = event.loaded / event.total;
-    updateProgress();
-  });
-  xhr.addEventListener("load", () => {
-    if (xhr.status === 201) {
-      let releaseAt = null;
-      try {
-        releaseAt = updating ? parseTimestamp(JSON.parse(xhr.responseText).release_at) : null;
-      } catch {
-        releaseAt = null;
-      }
-      state.upload = { status: "done", releaseDay: releaseDay(), releaseAt, updating, rowsChanged: manifestHasRowChanges(manifest) };
-      clearDraft();
-    } else if (xhr.status === 401) {
-      state.upload = { status: "failed", text: "Nicht hochgeladen, weil die Anmeldung abgelaufen war. Bitte erneut hochladen." };
+function resumeDraft(draft) {
+  pickFiles({ shouldPickFolder: true }, (fileList) => {
+    const selection = readFileInput(fileList);
+    if (!selection) return;
+    if (selection.error || selection.songName !== draft.songName) {
+      state.folderError = selection.error ?? `Falscher Ordner: „${draft.songName}“ erwartet, „${selection.songName}“ gewählt.`;
       render();
-      renderLogin("Anmeldung abgelaufen. Bitte neu anmelden.");
       return;
-    } else {
-      let code = null;
-      try {
-        code = JSON.parse(xhr.responseText).error;
-      } catch {
-        code = null;
-      }
-      state.upload = {
-        status: "failed",
-        text: ownValue(uploadErrors, code) ?? `Upload fehlgeschlagen (${xhr.status}).`,
-      };
     }
-    render();
+    selectFolder(selection, false);
+    state.categoryId = draft.categoryId;
+    state.renames = draft.renames ?? {};
+    state.excludedPaths = new Set(draft.excluded ?? []);
+    state.confirmedWarnings = new Set(draft.confirmed ?? []);
+    state.visibilityByPath = new Map(
+      (draft.settings ?? []).map(([path, visibility]) => [path, { mode: visibility.mode, ids: new Set(visibility.ids), source: visibility.source }]),
+    );
+    state.release = draft.release ?? state.release;
+    state.publisher = { name: draft.publisher?.name ?? "", url: draft.publisher?.url ?? "" };
+    const existingSongPromise = draft.update ? loadExistingSong(draft.update.songId) : Promise.resolve(null);
+    existingSongPromise
+      .then((existingSong) => {
+        if (existingSong) state.update = { mode: draft.update.mode, songId: draft.update.songId, existingSong };
+        return runCheck();
+      })
+      .then(
+        () => {
+          if (state.checkResult) goToStep(isStepAvailable(draft.step) ? draft.step : 2);
+        },
+        (error) => {
+          if (error instanceof SessionExpired) return;
+          state.updateError = "Song nicht geladen. Auf der Seite Kategorie erneut wählen.";
+          goToStep(1);
+        },
+      );
   });
-  xhr.addEventListener("error", () => {
-    state.upload = { status: "failed", text: "Keine Verbindung zum Server." };
-    render();
-  });
-  xhr.send(form);
 }
 
-function manifestHasRowChanges(manifest) {
-  return manifest.count_ins.length + manifest.playbacks.length + manifest.sheet_music.length > 0;
-}
-
-function updateProgress() {
-  const bar = document.querySelector(".progress-bar");
-  const label = document.querySelector(".progress-label");
-  if (!bar || !label) return;
-  const percent = Math.round(state.upload.progress * 100);
-  bar.style.width = `${percent}%`;
-  bar.parentElement.setAttribute("aria-valuenow", String(percent));
-  label.textContent = `${percent} %`;
-}
-
-function resetSong() {
-  state.songName = null;
-  state.files = [];
-  state.directories = null;
-  state.renames = {};
-  state.result = null;
-  state.confirmed = new Set();
-  state.cardIndex = new Map();
-  state.release = { mode: "earliest", date: "", month: "" };
-  state.publisher = { name: "", url: "" };
-  state.update = null;
-  state.updateError = null;
-  state.hashes = new Map();
-  state.excluded = new Set();
-  state.openPickers = new Set();
-  state.listFilter = new Map();
-  state.settings = new Map();
-  state.upload = null;
-  state.folderError = null;
-  state.checkError = null;
-  inspectionCache.clear();
-  stopPlayer();
-  decodedAudio.clear();
-  goTo(0);
-}
-
-async function logout() {
+function clearDraft() {
   try {
-    await fetch("/api/logout", { method: "POST", credentials: "same-origin" });
-  } finally {
-    renderLogin();
-  }
+    localStorage.removeItem(draftKey);
+  } catch {}
 }
 
-function header(withSteps = false) {
-  const category = state.reference?.categories.find((entry) => entry.id === state.categoryId);
-  return h(
-    "header",
-    { class: "topbar" },
-    h(
-      "div",
-      { class: "topbar-inner" },
-      h(
-        "div",
-        { class: "brand" },
-        h("span", { class: "brand-name" }, "Zamaric Upload", demo ? h("span", { class: "tag" }, "Testmodus") : null),
-        withSteps && state.songName && state.step > 0
-          ? h("span", { class: "brand-context" }, state.songName, category && state.step > 1 ? ` · ${category.name}` : "")
-          : null,
-      ),
-      withSteps ? stepper() : null,
-      h("div", { class: "topbar-end" }, demo ? null : h("button", { class: "link", type: "button", onclick: logout }, "Abmelden")),
-    ),
-  );
-}
-
-function renderLogin(notice = null) {
-  signedIn = false;
-  if (loginDialog?.open) {
-    loginDialog.querySelector(".form-error").textContent = notice ?? "";
-    return;
-  }
-  if (!state.reference) render();
-  const passwordInput = h("input", {
-    id: "password",
-    type: "password",
-    autocomplete: "current-password",
-    autofocus: true,
-    required: true,
-  });
-  const errorBox = h("p", { class: "form-error", role: "alert" }, notice ?? "");
-  const submit = h("button", { class: "button primary", type: "submit" }, "Anmelden");
-  const form = h(
-    "form",
-    {
-      class: "card login",
-      onsubmit: async (event) => {
-        event.preventDefault();
-        submit.disabled = true;
-        errorBox.textContent = "";
-        try {
-          const response = await request("/api/login", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ password: passwordInput.value }),
-          });
-          if (response.ok) {
-            dialog.close();
-            dialog.remove();
-            loginDialog = null;
-            await start();
-            return;
-          }
-          const code = await readError(response);
-          errorBox.textContent = ownValue(loginErrors, code) ?? "Anmeldung fehlgeschlagen.";
-        } catch {
-          errorBox.textContent = "Keine Verbindung zum Server.";
+async function readFolderEntry(rootFolderEntry) {
+  const files = [];
+  const folders = new Set();
+  const walkFolder = async (currentFolderEntry, prefix) => {
+    const reader = currentFolderEntry.createReader();
+    let batch;
+    do {
+      batch = await readFolderEntries(reader);
+      for (const child of batch) {
+        const path = prefix ? `${prefix}/${child.name}` : child.name;
+        if (child.isDirectory) {
+          folders.add(path.normalize("NFC"));
+          await walkFolder(child, path);
+        } else {
+          const file = await readEntryFile(child);
+          files.push({ path: path.normalize("NFC"), size: file.size, file });
         }
-        submit.disabled = false;
-        passwordInput.select();
-      },
-    },
-    h("p", { class: "brand-name muted" }, "Zamaric Upload"),
-    h("h1", { id: "login-title" }, "Anmelden"),
-    h("label", { for: "password" }, "Passwort"),
-    passwordInput,
-    errorBox,
-    submit,
-  );
-  const dialog = h(
-    "dialog",
-    { class: "login-dialog", "aria-labelledby": "login-title", oncancel: (event) => event.preventDefault() },
-    form,
-  );
-  loginDialog = dialog;
-  document.body.append(dialog);
-  dialog.showModal();
-  passwordInput.focus();
-}
-
-function stepper() {
-  return h(
-    "nav",
-    { class: "stepper", "aria-label": "Schritte" },
-    h(
-      "ol",
-      {},
-      steps.map((step, index) => {
-        if (stepHidden(index)) return null;
-        const number = steps.slice(0, index + 1).filter((_, earlier) => !stepHidden(earlier)).length;
-        let note = null;
-        if (state.result && (step.id === "sheetMusic" || step.id === "playbacks" || step.id === "overview")) {
-          const status = areaStatus(step.id);
-          const errors = status.errors + (step.id === "sheetMusic" ? publisherProblems().length : 0);
-          if (errors > 0) note = h("span", { class: "step-note error" }, plural(errors, "Fehler", "Fehler"));
-          else if (status.openWarnings > 0) note = h("span", { class: "step-note warning" }, plural(status.openWarnings, "Warnung", "Warnungen"));
-        }
-        const position = index < state.step ? "done" : index === state.step ? "current" : "upcoming";
-        return h(
-          "li",
-          { class: position },
-          h(
-            "button",
-            {
-              type: "button",
-              class: "step",
-              disabled: !stepAvailable(index) || state.checking,
-              "aria-current": index === state.step ? "step" : null,
-              onclick: () => goTo(index),
-            },
-            h("span", { class: "step-dot", "aria-hidden": "true" }, position === "done" ? "✓" : String(number)),
-            h("span", { class: "step-title" }, step.title),
-            note,
-          ),
-        );
-      }),
-    ),
-  );
-}
-
-function statusNote(areas, extra = [], doneText = "Alles erledigt") {
-  let errors = 0;
-  let warnings = 0;
-  for (const area of areas) {
-    const status = areaStatus(area);
-    errors += status.errors;
-    warnings += status.openWarnings;
-  }
-  const parts = [
-    errors > 0 ? plural(errors, "Fehler", "Fehler") : null,
-    warnings > 0 ? `${plural(warnings, "Warnung", "Warnungen")} offen` : null,
-    ...extra,
-  ].filter(Boolean);
-  if (parts.length === 0) return h("p", { class: "page-nav-note ok" }, doneText);
-  return h("p", { class: `page-nav-note ${errors > 0 ? "error" : "warning"}` }, parts.join(" · "));
-}
-
-function invalidPlaybackNote() {
-  const invalid = state.result?.playbacks.filter((playback) => !playbackSettingsValid(playback)).length ?? 0;
-  return invalid > 0 ? `Instrument wählen bei ${plural(invalid, "Playback", "Playbacks")}` : null;
-}
-
-function publisherNote() {
-  return publisherProblems().length > 0 ? "Verlagsnoten fehlerhaft" : null;
-}
-
-function stepNote() {
-  if (state.step === 0) return state.songName ? null : h("p", { class: "page-nav-note" }, "Ordner wählen");
-  if (state.step === 1) {
-    if (state.categoryId == null) return h("p", { class: "page-nav-note" }, "Kategorie wählen");
-    return existingSongInCategory() && !state.update ? h("p", { class: "page-nav-note" }, "Wählen, was aktualisiert wird") : null;
-  }
-  if (!state.result) return null;
-  if (state.step === 2) return statusNote(["sheetMusic"], [publisherNote()]);
-  if (state.step === 3) return statusNote(["playbacks"], [invalidPlaybackNote()]);
-  return statusNote(
-    ["overview", "sheetMusic", "playbacks"],
-    [publisherNote(), invalidPlaybackNote(), releaseDateValid() ? null : "Freigabe-Tag wählen"],
-    "Bereit zum Hochladen",
-  );
-}
-
-function pageNavigation({ back = true, next = null }) {
-  return h(
-    "div",
-    { class: "page-nav" },
-    back && state.step > 0
-      ? h("button", { class: "button", type: "button", onclick: () => goTo(state.step - 1) }, "Zurück")
-      : h("span"),
-    stepNote() ?? h("span"),
-    next ?? h("span"),
-  );
-}
-
-function filterBar(rows) {
-  const counts = {
-    all: rows.length,
-    error: rows.filter((row) => row.status === "error").length,
-    warning: rows.filter((row) => row.status === "warning").length,
+      }
+    } while (batch.length > 0);
   };
-  const current = state.listFilter.get(state.step) ?? "all";
-  if (counts.error === 0 && counts.warning === 0 && current === "all") return null;
-  return h(
-    "div",
-    { class: "filter", role: "group", "aria-label": "Dateien filtern" },
-    [
-      ["all", "Alle"],
-      ["error", "Fehler"],
-      ["warning", "Warnungen"],
-    ].map(([value, label]) =>
-      h(
-        "button",
-        {
-          type: "button",
-          class: `filter-option ${value}`,
-          "aria-pressed": String(current === value),
-          disabled: counts[value] === 0 && current !== value,
-          onclick: () => {
-            state.listFilter.set(state.step, value);
-            render();
-          },
-        },
-        label,
-        h("span", { class: "filter-count" }, String(counts[value])),
-      ),
-    ),
-  );
+  await walkFolder(rootFolderEntry, "");
+  return { songName: rootFolderEntry.name.normalize("NFC"), folders, files };
 }
 
-function filterRows(rows) {
-  const current = state.listFilter.get(state.step) ?? "all";
-  return current === "all" ? rows : rows.filter((row) => row.status === current);
+/** Liest den nächsten Stapel Einträge aus [reader]; ein leerer Stapel heißt fertig */
+function readFolderEntries(reader) {
+  return new Promise((resolve, reject) => reader.readEntries(resolve, reject));
 }
 
-function filterEmpty(rows) {
-  if (rows.length > 0 || (state.listFilter.get(state.step) ?? "all") === "all") return null;
-  return h(
-    "p",
-    { class: "filter-empty muted" },
-    "Keine Dateien in diesem Filter. ",
-    h(
-      "button",
-      {
-        class: "link",
-        type: "button",
-        onclick: () => {
-          state.listFilter.set(state.step, "all");
-          render();
-        },
-      },
-      "Alle zeigen",
-    ),
-  );
+/** Liest das File zu einem Dateieintrag aus dem Drag-and-drop */
+function readEntryFile(entry) {
+  return new Promise((resolve, reject) => entry.file(resolve, reject));
 }
 
-function nextButton(label = "Weiter") {
-  return h(
-    "button",
-    {
-      class: "button primary",
-      type: "button",
-      disabled: !stepAvailable(state.step + 1) || state.checking,
-      onclick: () => goTo(state.step + 1),
-    },
-    label,
-  );
+function summarizeFolder() {
+  const visibleFiles = listActiveFiles().filter((entry) => !isIgnoredName(getBaseName(entry.path)));
+  const countMatching = (matchesSegments) => visibleFiles.filter((entry) => matchesSegments(entry.path.split("/"))).length;
+  return [
+    formatCount(countMatching((segments) => segments[0] === "Noten" && segments.length === 2), "Noten", "Noten"),
+    formatCount(countMatching((segments) => segments[0] === "Playbacks" && segments.length === 2), "Playback", "Playbacks"),
+    formatCount(countMatching((segments) => segments[0] === "Playbacks" && segments[1] === "Einzaehler" && segments.length === 3), "Einzähler", "Einzähler"),
+    formatBytes(visibleFiles.reduce((sum, entry) => sum + entry.size, 0)),
+  ].join(" · ");
 }
 
-function suggestionButton(message) {
-  if (!message.suggestion) return null;
-  return h(
-    "button",
-    { class: "button small suggestion", type: "button", title: basename(message.suggestion), onclick: () => acceptSuggestions([message]) },
-    message.suggestion_label ? `→ ${message.suggestion_label}` : "Übernehmen",
-  );
-}
-
-function confirmButton(message) {
-  if (message.severity !== "warning") return null;
-  const key = warningKey(message);
-  const done = state.confirmed.has(key);
-  return h(
-    "button",
-    {
-      class: done ? "button small quiet" : "button small",
-      type: "button",
-      onclick: () => {
-        if (done) state.confirmed.delete(key);
-        else state.confirmed.add(key);
-        render();
-      },
-    },
-    done ? "Rückgängig" : "So lassen",
-  );
-}
-
-function messageRow(message, { rowPath = null, showPath = false } = {}) {
-  const done = message.severity === "warning" && state.confirmed.has(warningKey(message));
-  const fromTimestamps = rowPath && message.path !== rowPath;
-  const where = [fromTimestamps ? "TXT" : null, message.line ? `Z. ${message.line}` : null].filter(Boolean).join(" · ");
-  return h(
-    "li",
-    { class: `message ${message.severity}${done ? " done" : ""}` },
-    h("span", { class: "message-icon", "aria-hidden": "true" }, done ? "✓" : message.severity === "warning" ? "!" : "×"),
-    h(
-      "div",
-      { class: "message-body" },
-      h("p", { class: "message-text" }, where ? h("span", { class: "message-where" }, where) : null, message.text),
-      showPath && message.path ? h("p", { class: "path muted" }, basename(message.path)) : null,
-    ),
-    h(
-      "div",
-      { class: "message-actions" },
-      suggestionButton(message),
-      exclusionButtons(message, true),
-      replaceButton(message, true),
-      confirmButton(message),
-    ),
-  );
-}
-
-function messagesBlock(area, messages) {
-  if (messages.length === 0) return null;
-  return h("section", { class: "card" }, h("h2", {}, "Allgemein"), cardStack(area, buildCards(messages)));
-}
-
-function moveCard(area, cards, target, motion) {
-  state.cardIndex.set(area, Math.max(0, Math.min(cards.length - 1, target)));
-  state.cardMotion = motion;
-  render();
-  root.querySelector(".stack-card [data-primary]")?.focus();
-}
-
-function nextOpenIndex(cards, from) {
-  for (let offset = 1; offset <= cards.length; offset++) {
-    const index = (from + offset) % cards.length;
-    if (!cardDone(cards[index])) return index;
-  }
-  return from;
-}
-
-function confirmCard(area, cards, index) {
-  for (const message of cards[index].messages) state.confirmed.add(warningKey(message));
-  moveCard(area, cards, nextOpenIndex(cards, index), "forward");
-}
-
-function unconfirmCard(card) {
-  for (const message of card.messages) state.confirmed.delete(warningKey(message));
-  render();
-}
-
-function cardStack(area, cards) {
-  const index = Math.min(state.cardIndex.get(area) ?? 0, cards.length - 1);
-  state.cardIndex.set(area, index);
-  const motion = state.cardMotion;
-  state.cardMotion = null;
-  const openCount = cards.filter((card) => !cardDone(card)).length;
-  if (openCount === 0) {
-    return h(
-      "div",
-      { class: "stack-done" },
-      h("p", { class: "all-good" }, "Alles erledigt"),
-      h("button", { class: "link", type: "button", onclick: () => moveCard(area, cards, 0, "back") }, "Bestätigte ansehen"),
-    );
-  }
-  const behind = Math.min(2, cards.length - index - 1);
-  return h(
-    "div",
-    {
-      class: "stack",
-      onkeydown: (event) => {
-        if (event.target.closest("input, details")) return;
-        if (event.key === "ArrowRight" && index < cards.length - 1) moveCard(area, cards, index + 1, "forward");
-        if (event.key === "ArrowLeft" && index > 0) moveCard(area, cards, index - 1, "back");
-      },
-    },
-    h("div", { class: `stack-pile behind-${behind}` }, stackCard(area, cards, index, motion, openCount)),
-  );
-}
-
-function stackCard(area, cards, index, motion, openCount) {
-  const card = cards[index];
-  const done = cardDone(card);
-  const isGroup = card.messages.length > 1;
-  const first = card.messages[0];
-  const withSuggestion = card.messages.filter((message) => message.suggestion);
-  const severityLabel = card.severity === "error" ? "Fehler" : "Warnung";
-
-  let primary = null;
-  if (withSuggestion.length > 0) {
-    primary = h(
-      "button",
-      {
-        class: "button primary",
-        type: "button",
-        "data-primary": true,
-        title: isGroup ? null : basename(first.suggestion),
-        onclick: () => acceptSuggestions(withSuggestion),
-      },
-      isGroup ? `Alle ${withSuggestion.length} übernehmen` : first.suggestion_label ? `→ ${first.suggestion_label}` : "Übernehmen",
-    );
-  }
-  let exclude = null;
-  if (isGroup) {
-    const exclusions = card.messages.map(exclusionsFor);
-    if (exclusions.every((options) => options.length === 1)) {
-      const paths = [...new Set(exclusions.flatMap((options) => options[0].paths))];
-      exclude = h("button", { class: "button", type: "button", onclick: () => excludePaths(paths) }, `Alle ${paths.length} auslassen`);
-    }
-  } else {
-    exclude = [exclusionButtons(first, false), replaceButton(first, false)];
-  }
-  let confirm = null;
-  if (card.severity === "warning") {
-    confirm = done
-      ? h("button", { class: "button", type: "button", onclick: () => unconfirmCard(card) }, "Rückgängig")
-      : h(
+function buildRecentUploadsCard() {
+  const songs = listUploadedSongs();
+  if (songs.length === 0) return null;
+  const categories = state.reference.categories ?? [];
+  const categoryNamesById = new Map(categories.map((category) => [category.id, category.name]));
+  const recentSongs = [...songs].sort((left, right) => right.created_at - left.created_at).slice(0, recentUploadCount);
+  const toggleAllSongs = () => {
+    state.shouldShowAllSongs = !state.shouldShowAllSongs;
+    render();
+  };
+  return createElement(
+    "section",
+    { class: "card" },
+    createElement("div", { class: "section-head" }, createElement("h2", {}, "Zuletzt hochgeladen")),
+    buildSongTable(recentSongs, categoryNamesById),
+    songs.length > recentUploadCount || state.shouldShowAllSongs
+      ? createElement(
           "button",
-          { class: primary ? "button" : "button primary", type: "button", "data-primary": primary ? null : true, onclick: () => confirmCard(area, cards, index) },
-          isGroup ? `Alle ${card.messages.length} so lassen` : "So lassen",
-        );
-  }
-
-  return h(
-    "article",
-    { class: `stack-card ${card.severity}${done ? " done" : ""}${motion ? ` enter-${motion}` : ""}`, tabindex: "-1" },
-    h(
-      "header",
-      { class: "stack-card-head" },
-      h("span", { class: `stack-severity ${card.severity}` }, done ? `${severityLabel} · bestätigt` : severityLabel),
-      h("span", { class: "muted" }, `${index + 1}/${cards.length} · ${openCount} offen`),
-    ),
-    isGroup
-      ? [
-          h("h3", { class: "stack-title" }, ownValue(groupTitles, card.code) ?? first.text, h("span", { class: "count" }, String(card.messages.length))),
-          h(
-            "details",
-            { class: "stack-group" },
-            h("summary", {}, "Dateien anzeigen"),
-            h("ul", { class: "messages" }, card.messages.map((message) => messageRow(message, { showPath: true }))),
-          ),
-        ]
-      : [
-          h("h3", { class: "stack-title" }, first.text),
-          first.path
-            ? h("p", { class: "path muted" }, basename(first.path), first.line ? ` · Z. ${first.line}` : "")
-            : null,
-        ],
-    h(
-      "footer",
-      { class: "stack-card-actions" },
-      h(
-        "button",
-        { class: "arrow-button", type: "button", "aria-label": "Vorherige", disabled: index === 0, onclick: () => moveCard(area, cards, index - 1, "back") },
-        "‹",
-      ),
-      h("span", { class: "stack-card-main" }, primary, confirm, exclude),
-      h(
-        "button",
-        {
-          class: "arrow-button",
-          type: "button",
-          "aria-label": "Nächste",
-          disabled: index === cards.length - 1,
-          "data-primary": !primary && !confirm ? true : null,
-          onclick: () => moveCard(area, cards, index + 1, "forward"),
-        },
-        "›",
-      ),
-    ),
-  );
-}
-
-function pairedTimestamps(audioPath) {
-  return state.result?.timestamp_pairs.find((pair) => pair.audio_path === audioPath)?.timestamps_path ?? null;
-}
-
-function listedRowPaths() {
-  const files = activeFiles().filter((entry) => !isIgnoredName(basename(entry.path)));
-  return files
-    .filter((entry) => {
-      const parts = entry.path.split("/");
-      return parts[0] === "Noten" || (parts[0] === "Playbacks" && parts.length === 2) || (parts[1] === "Einzaehler" && parts.length === 3);
-    })
-    .map((entry) => entry.path);
-}
-
-function inlineRowPath(message) {
-  if (!message.path) return null;
-  const pair = state.result?.timestamp_pairs.find((candidate) => candidate.timestamps_path === message.path);
-  if (pair) return pair.audio_path;
-  return listedRowPaths().includes(message.path) ? message.path : null;
-}
-
-function rowMessages(rowPath) {
-  const timestamps = pairedTimestamps(rowPath);
-  return (state.result?.messages ?? []).filter((message) => message.path === rowPath || (timestamps && message.path === timestamps));
-}
-
-function stackMessagesFor(area) {
-  return messagesFor(area).filter((message) => !inlineRowPath(message));
-}
-
-function inlineMessages(rowPath) {
-  const messages = orderedMessages(rowMessages(rowPath));
-  if (messages.length === 0) return null;
-  return h("ul", { class: "messages inline-messages" }, messages.map((message) => messageRow(message, { rowPath })));
-}
-
-function bulkBar(rowPaths) {
-  const messages = rowPaths.flatMap(rowMessages);
-  const withSuggestion = messages.filter((message) => message.suggestion);
-  const minorWarnings = messages.filter(
-    (message) => message.severity === "warning" && groupableWarnings.has(message.code) && !state.confirmed.has(warningKey(message)),
-  );
-  if (withSuggestion.length < 2 && minorWarnings.length < 2) return null;
-  return h(
-    "div",
-    { class: "actions" },
-    withSuggestion.length > 1
-      ? h("button", { class: "button small", type: "button", onclick: () => acceptSuggestions(withSuggestion) }, `Alle ${withSuggestion.length} Vorschläge übernehmen`)
-      : null,
-    minorWarnings.length > 1
-      ? h(
-          "button",
-          {
-            class: "button small",
-            type: "button",
-            onclick: () => {
-              for (const message of minorWarnings) state.confirmed.add(warningKey(message));
-              render();
-            },
-          },
-          `Alle ${minorWarnings.length} kleinen Warnungen so lassen`,
+          { class: "button small song-toggle", type: "button", "aria-expanded": String(state.shouldShowAllSongs), onclick: toggleAllSongs },
+          state.shouldShowAllSongs ? "Alle Songs ausblenden" : `Alle Songs anzeigen (${songs.length})`,
         )
       : null,
+    state.shouldShowAllSongs ? buildAllSongsSection(songs, categories) : null,
   );
 }
 
-function fileStatus(path) {
-  const messages = [
-    ...rowMessages(path),
-    ...(state.result?.messages ?? []).filter((message) => message.path && path.startsWith(`${message.path}/`)),
-  ];
-  if (messages.some((message) => message.severity === "error")) return "error";
-  if (messages.some((message) => message.severity === "warning" && !state.confirmed.has(warningKey(message)))) return "warning";
-  return "ok";
-}
-
-function statusIcon(status) {
-  const labels = { error: "Fehler", warning: "Warnung", ok: "In Ordnung" };
-  const symbols = { error: "×", warning: "!", ok: "✓" };
-  return h("span", { class: `status-icon ${status}`, title: labels[status], "aria-label": labels[status] }, symbols[status]);
-}
-
-function nameLabel(name) {
-  const prefix = `${state.songName} - `;
-  if (!state.songName || !name.startsWith(prefix) || name.length === prefix.length) return name;
-  return [h("span", { class: "name-prefix" }, prefix), name.slice(prefix.length)];
-}
-
-function fileName(original) {
-  const corrected = effectivePath(original);
-  if (corrected === original) return h("span", { class: "path" }, nameLabel(basename(original)));
-  return h(
-    "span",
-    { class: "file-name" },
-    h("span", { class: "path" }, nameLabel(basename(corrected))),
-    h(
-      "span",
-      { class: "renamed" },
-      "statt ",
-      basename(original),
-      " · ",
-      h("button", { class: "link", type: "button", onclick: () => undoRename(original) }, "rückgängig"),
-    ),
-  );
-}
-
-function sortByName(rows) {
-  const stem = (path) => basename(path).replace(/\.[^.]+$/, "");
-  return rows.sort((left, right) => stem(left.path).localeCompare(stem(right.path), "de"));
-}
-
-function renderFolderStep() {
-  const input = h("input", {
-    type: "file",
-    class: "visually-hidden",
-    id: "folder",
-    webkitdirectory: true,
-    multiple: true,
-    onchange: (event) => selectFolder(filesFromInput(event.target.files)),
-  });
-  const zone = h(
-    "label",
-    {
-      class: "dropzone",
-      for: "folder",
-      ondragover: (event) => {
-        event.preventDefault();
-        zone.classList.add("active");
-      },
-      ondragleave: () => zone.classList.remove("active"),
-      ondrop: (event) => {
-        event.preventDefault();
-        zone.classList.remove("active");
-        const entries = [...event.dataTransfer.items]
-          .map((item) => item.webkitGetAsEntry?.())
-          .filter(Boolean);
-        if (entries.length !== 1 || !entries[0].isDirectory) {
-          selectFolder({ error: "Genau einen Song-Ordner hierher ziehen." });
-          return;
-        }
-        filesFromDirectoryEntry(entries[0]).then(selectFolder, () =>
-          selectFolder({ error: "Ordner nicht lesbar." }),
-        );
-      },
-    },
-    state.songName
-      ? [
-          h("span", { class: "dropzone-title" }, state.songName),
-          h("span", { class: "folder-summary" }, folderSummary()),
-          h("span", { class: "muted" }, "Anderen Ordner hierher ziehen oder klicken"),
-        ]
-      : [h("span", { class: "dropzone-title" }, "Song-Ordner hierher ziehen"), h("span", { class: "muted" }, "oder klicken")],
-  );
-  if (state.songName) zone.classList.add("chosen");
-  return [
-    draftCard(),
-    pageTitle("Song-Ordner wählen", "Ein Ordner pro Song, darin „Noten“ und „Playbacks“.", false),
-    zone,
-    input,
-    state.folderError ? h("p", { class: "form-error", role: "alert" }, state.folderError) : null,
-    pageNavigation({ next: nextButton() }),
-    recentUploadsCard(),
-  ];
-}
-
-const recentUploadCount = 5;
-
-function parseTimestamp(text) {
-  return new Date(text.replace(/(\.\d{3})\d+/, "$1"));
-}
-
-const uploadedFormat = new Intl.DateTimeFormat("de-DE", {
-  timeZone: berlinZone,
-  day: "2-digit",
-  month: "2-digit",
-  hour: "2-digit",
-  minute: "2-digit",
-});
-const approvedFormat = new Intl.DateTimeFormat("de-DE", { timeZone: berlinZone, day: "2-digit", month: "2-digit", year: "numeric" });
-
-function formatReleaseMoment(moment) {
-  const parts = berlinParts(moment);
-  if (parts.hour === releaseHour && parts.minute === 0) return formatReleaseDay(dayString(parts.year, parts.month, parts.day));
-  const text = new Intl.DateTimeFormat("de-DE", {
-    timeZone: berlinZone,
-    weekday: "short",
-    day: "2-digit",
-    month: "2-digit",
-    year: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-  }).format(moment);
-  return `${text} Uhr`;
-}
-
-function uploadedSongs() {
+function listUploadedSongs() {
   return (state.reference?.songs ?? [])
     .filter((song) => song.created_at && song.release_at)
     .map((song) => ({
       ...song,
-      created_at: parseTimestamp(song.created_at),
-      release_at: parseTimestamp(song.release_at),
+      created_at: parseServerTime(song.created_at),
+      release_at: parseServerTime(song.release_at),
     }));
 }
 
-function songTable(songs, categoryNames) {
-  return h(
+function buildSongTable(songs, categoryNamesById) {
+  return createElement(
     "div",
     { class: "table-wrap" },
-    h(
+    createElement(
       "table",
       {},
-      h(
+      createElement(
         "thead",
         {},
-        h("tr", {}, h("th", {}, "Song"), categoryNames ? h("th", {}, "Kategorie") : null, h("th", {}, "Hochgeladen"), h("th", {}, "Freigabe")),
+        createElement("tr", {}, createElement("th", {}, "Song"), categoryNamesById ? createElement("th", {}, "Kategorie") : null, createElement("th", {}, "Hochgeladen"), createElement("th", {}, "Freigabe")),
       ),
-      h(
+      createElement(
         "tbody",
         {},
         songs.map((song) =>
-          h(
+          createElement(
             "tr",
             {},
-            h("td", {}, song.name),
-            categoryNames ? h("td", {}, categoryNames.get(song.category_id) ?? "–") : null,
-            h("td", {}, `${uploadedFormat.format(song.created_at)} Uhr`),
-            h(
+            createElement("td", {}, song.name),
+            categoryNamesById ? createElement("td", {}, categoryNamesById.get(song.category_id) ?? "–") : null,
+            createElement("td", {}, `${uploadDateFormat.format(song.created_at)} Uhr`),
+            createElement(
               "td",
               { class: song.release_at <= new Date() ? "" : "muted" },
               song.release_at <= new Date()
-                ? `freigegeben am ${approvedFormat.format(song.release_at)}`
+                ? `freigegeben am ${releaseDateFormat.format(song.release_at)}`
                 : `wartet bis ${formatReleaseMoment(song.release_at)}`,
             ),
           ),
@@ -1917,271 +1925,313 @@ function songTable(songs, categoryNames) {
   );
 }
 
-function recentUploadsCard() {
-  const songs = uploadedSongs();
-  if (songs.length === 0) return null;
-  const categories = state.reference.categories ?? [];
-  const categoryNames = new Map(categories.map((category) => [category.id, category.name]));
-  const recent = [...songs].sort((left, right) => right.created_at - left.created_at).slice(0, recentUploadCount);
-  const toggle = () => {
-    state.showAllSongs = !state.showAllSongs;
-    render();
-  };
-  return h(
-    "section",
-    { class: "card" },
-    h("div", { class: "section-head" }, h("h2", {}, "Zuletzt hochgeladen")),
-    songTable(recent, categoryNames),
-    songs.length > recentUploadCount || state.showAllSongs
-      ? h(
-          "button",
-          { class: "button small song-toggle", type: "button", "aria-expanded": String(state.showAllSongs), onclick: toggle },
-          state.showAllSongs ? "Alle Songs ausblenden" : `Alle Songs anzeigen (${songs.length})`,
-        )
-      : null,
-    state.showAllSongs ? allSongsSection(songs, categories) : null,
-  );
-}
-
-function searchKey(text) {
-  return text.normalize("NFD").replace(/\p{Diacritic}/gu, "").toLowerCase();
-}
-
-function allSongsSection(songs, categories) {
-  const list = h("div", { class: "song-groups" });
-  const fillList = () => list.replaceChildren(...songGroups(songs, categories));
-  const search = h("input", {
+function buildAllSongsSection(songs, categories) {
+  const songList = createElement("div", { class: "song-groups" });
+  const fillSongList = () => songList.replaceChildren(...buildSongGroups(songs, categories));
+  const searchInput = createElement("input", {
     type: "search",
     placeholder: "Song suchen",
     "aria-label": "Song suchen",
     value: state.songSearch,
     oninput: (event) => {
       state.songSearch = event.target.value;
-      fillList();
+      fillSongList();
     },
   });
-  const categorySelect = h(
+  const categorySelect = createElement(
     "select",
     {
       "aria-label": "Kategorie",
       onchange: (event) => {
         state.songCategoryFilter = event.target.value === "" ? null : Number(event.target.value);
-        fillList();
+        fillSongList();
       },
     },
-    h("option", { value: "" }, "Alle Kategorien"),
+    createElement("option", { value: "" }, "Alle Kategorien"),
     categories.map((category) =>
-      h("option", { value: String(category.id), selected: category.id === state.songCategoryFilter }, category.name),
+      createElement("option", { value: String(category.id), selected: category.id === state.songCategoryFilter }, category.name),
     ),
   );
-  fillList();
-  return [h("div", { class: "song-filters" }, search, categorySelect), list];
+  fillSongList();
+  return [createElement("div", { class: "song-filters" }, searchInput, categorySelect), songList];
 }
 
-function songGroups(songs, categories) {
-  const query = searchKey(state.songSearch.trim());
-  const groups = categories
+function buildSongGroups(songs, categories) {
+  const query = normalizeSearchText(state.songSearch.trim());
+  const songGroups = categories
     .filter((category) => state.songCategoryFilter == null || category.id === state.songCategoryFilter)
     .map((category) => {
-      const matching = songs
-        .filter((song) => song.category_id === category.id && searchKey(song.name).includes(query))
+      const matchingSongs = songs
+        .filter((song) => song.category_id === category.id && normalizeSearchText(song.name).includes(query))
         .sort((left, right) => left.name.localeCompare(right.name, "de"));
-      if (matching.length === 0) return null;
-      return h(
+      if (matchingSongs.length === 0) return null;
+      return createElement(
         "div",
         { class: "song-group" },
-        h("h3", {}, category.name, h("span", { class: "count" }, String(matching.length))),
-        songTable(matching, null),
+        createElement("h3", {}, category.name, createElement("span", { class: "count" }, String(matchingSongs.length))),
+        buildSongTable(matchingSongs, null),
       );
     })
     .filter(Boolean);
-  return groups.length > 0 ? groups : [h("p", { class: "muted" }, "Keine Songs gefunden")];
+  return songGroups.length > 0 ? songGroups : [createElement("p", { class: "muted" }, "Keine Songs gefunden")];
 }
 
-function folderSummary() {
-  const visibleFiles = activeFiles().filter((entry) => !isIgnoredName(basename(entry.path)));
-  const countIn = (test) => visibleFiles.filter((entry) => test(entry.path.split("/"))).length;
-  return [
-    plural(countIn((parts) => parts[0] === "Noten" && parts.length === 2), "Noten", "Noten"),
-    plural(countIn((parts) => parts[0] === "Playbacks" && parts.length === 2), "Playback", "Playbacks"),
-    plural(countIn((parts) => parts[0] === "Playbacks" && parts[1] === "Einzaehler" && parts.length === 3), "Einzähler", "Einzähler"),
-    formatBytes(visibleFiles.reduce((sum, entry) => sum + entry.size, 0)),
-  ].join(" · ");
+/** Vereinfacht [text] für die Suche: ohne Akzente und kleingeschrieben */
+function normalizeSearchText(text) {
+  return text.normalize("NFD").replace(/\p{Diacritic}/gu, "").toLowerCase();
 }
 
-function existingSongInCategory() {
-  return (state.reference?.songs ?? []).find(
-    (song) => song.category_id === state.categoryId && song.name.normalize("NFC").toLowerCase() === state.songName.toLowerCase(),
-  );
-}
-
-const updateModes = [
-  ["all", "Song aktualisieren", "Noten und Playbacks"],
-  ["sheetMusic", "Nur Noten aktualisieren", "Ordner „Playbacks“ wird ignoriert"],
-  ["playbacks", "Nur Playbacks aktualisieren", "Ordner „Noten“ wird ignoriert"],
-];
-
-const updateModeSummaries = { all: "Noten und Playbacks", sheetMusic: "Nur Noten", playbacks: "Nur Playbacks" };
-
-async function chooseUpdate(song, mode) {
-  state.updateLoading = true;
-  state.updateError = null;
-  render();
-  try {
-    const existing = state.update?.songId === song.id ? state.update.existing : await loadExistingSong(song.id);
-    const firstChoice = state.update == null;
-    state.update = { mode, songId: song.id, existing };
-    if (firstChoice) state.publisher = { name: existing.publisher_name ?? "", url: existing.publisher_url ?? "" };
-  } catch (error) {
-    state.updateLoading = false;
-    if (error instanceof SessionExpired) return;
-    state.updateError = "Song nicht geladen. Erneut versuchen.";
-    render();
-    return;
-  }
-  state.updateLoading = false;
-  state.result = null;
-  render();
-}
-
-function updateCard(song) {
-  const pending = state.update?.existing.pending_release_at ?? null;
-  return h(
-    "section",
-    { class: "card update-choice" },
-    h("h2", {}, `„${song.name}“ gibt es hier schon`),
-    h(
-      "div",
-      { class: "option-list update-options", role: "group", "aria-label": "Song aktualisieren" },
-      updateModes.map(([mode, label, detail]) =>
-        h(
-          "button",
-          {
-            type: "button",
-            class: "option",
-            disabled: state.updateLoading || state.checking,
-            "aria-pressed": String(state.update?.mode === mode),
-            onclick: () => chooseUpdate(song, mode),
-          },
-          h("span", { class: "option-dot", "aria-hidden": "true" }),
-          h("span", { class: "option-text" }, h("span", { class: "option-label" }, label), h("span", { class: "option-detail" }, detail)),
-        ),
-      ),
-    ),
-    pending ? h("p", { class: "warning-note" }, `Es wartet schon eine Änderung (Freigabe ${formatReleaseMoment(parseTimestamp(pending))}). Sie wird durch diese ersetzt.`) : null,
-    state.updateLoading ? h("p", { class: "muted", role: "status" }, "Lade Song …") : null,
-    state.updateError ? h("p", { class: "form-error", role: "alert" }, state.updateError) : null,
-  );
-}
-
+// Schritt Kategorie
 function renderCategoryStep() {
   const categories = state.reference?.categories ?? [];
-  const choose = (id) => {
+  const chooseCategory = (id) => {
     if (state.categoryId !== id) {
       state.categoryId = id;
-      state.result = null;
+      state.checkResult = null;
       state.checkError = null;
       state.update = null;
       state.updateError = null;
     }
     render();
   };
-  const existingSong = state.categoryId == null ? null : existingSongInCategory();
+  const existingSong = state.categoryId == null ? null : findExistingSongInCategory();
   const proceed = () => {
-    if (state.result) {
-      goTo(2);
+    if (state.checkResult) {
+      goToStep(2);
       return;
     }
     runCheck().then(() => {
-      if (state.result) goTo(2);
+      if (state.checkResult) goToStep(2);
     });
   };
   const songs = state.reference?.songs ?? [];
   return [
-    pageTitle("Kategorie wählen", `In welche Kategorie gehört „${state.songName}“?`, false),
-    h(
+    buildPageTitle("Kategorie wählen", `In welche Kategorie gehört „${state.songName}“?`, false),
+    createElement(
       "div",
       { class: "category-grid", role: "radiogroup", "aria-label": "Kategorie" },
       categories.map((category) => {
-        const selected = category.id === state.categoryId;
-        const inCategory = songs.filter((song) => song.category_id === category.id);
-        const exists = inCategory.some((song) => song.name.normalize("NFC").toLowerCase() === state.songName.toLowerCase());
-        return h(
+        const isSelected = category.id === state.categoryId;
+        const songsInCategory = songs.filter((song) => song.category_id === category.id);
+        const hasSameSong = songsInCategory.some((song) => song.name.normalize("NFC").toLowerCase() === state.songName.toLowerCase());
+        return createElement(
           "button",
           {
             type: "button",
             role: "radio",
-            "aria-checked": selected ? "true" : "false",
-            class: `category-tile${selected ? " selected" : ""}`,
-            disabled: state.checking,
-            onclick: () => choose(category.id),
+            "aria-checked": isSelected ? "true" : "false",
+            class: `category-tile${isSelected ? " selected" : ""}`,
+            disabled: state.isChecking,
+            onclick: () => chooseCategory(category.id),
           },
-          h("span", { class: "category-name" }, category.name),
-          h("span", { class: "muted" }, plural(inCategory.length, "Song", "Songs")),
-          exists ? h("span", { class: "category-exists" }, `„${state.songName}“ gibt es hier schon`) : null,
-          selected ? h("span", { class: "category-check", "aria-hidden": "true" }, "✓") : null,
+          createElement("span", { class: "category-name" }, category.name),
+          createElement("span", { class: "muted" }, formatCount(songsInCategory.length, "Song", "Songs")),
+          hasSameSong ? createElement("span", { class: "category-exists" }, `„${state.songName}“ gibt es hier schon`) : null,
+          isSelected ? createElement("span", { class: "category-check", "aria-hidden": "true" }, "✓") : null,
         );
       }),
     ),
-    existingSong ? updateCard(existingSong) : null,
+    existingSong ? buildUpdateCard(existingSong) : null,
     state.checkError
-      ? h("p", { class: "form-error", role: "alert" }, state.checkError, " ", h("button", { class: "link", type: "button", onclick: runCheck }, "Erneut versuchen"))
+      ? createElement("p", { class: "form-error", role: "alert" }, state.checkError, " ", createElement("button", { class: "link", type: "button", onclick: runCheck }, "Erneut versuchen"))
       : null,
-    pageNavigation({
-      next: h(
+    buildPageNavigation({
+      nextButton: createElement(
         "button",
         {
           class: "button primary",
           type: "button",
-          disabled: state.categoryId == null || state.checking || (existingSong != null && state.update == null),
+          disabled: state.categoryId == null || state.isChecking || (existingSong != null && state.update == null),
           onclick: proceed,
         },
-        state.checking ? "Prüfe …" : "Weiter",
+        state.isChecking ? "Prüfe …" : "Weiter",
       ),
     }),
   ];
 }
 
-const viewerPreview = 3;
-
-function viewerList(viewers) {
-  if (viewers.length <= viewerPreview + 1) return viewers.join(", ");
-  return h(
-    "details",
-    { class: "viewers" },
-    h("summary", {}, viewers.slice(0, viewerPreview).join(", "), h("span", { class: "tag" }, `+${viewers.length - viewerPreview}`)),
-    h("p", {}, viewers.slice(viewerPreview).join(", ")),
+/** Gibt den Song gleichen Namens in der gewählten Kategorie zurück, falls es ihn schon gibt */
+function findExistingSongInCategory() {
+  return (state.reference?.songs ?? []).find(
+    (song) => song.category_id === state.categoryId && song.name.normalize("NFC").toLowerCase() === state.songName.toLowerCase(),
   );
 }
 
-function refreshStatus() {
-  root.querySelector(".topbar")?.replaceWith(header(true));
-  root.querySelector(".page-nav")?.children[1]?.replaceWith(stepNote() ?? h("span"));
-  saveDraft();
+function buildUpdateCard(song) {
+  const pendingReleaseAt = state.update?.existingSong.pending_release_at ?? null;
+  return createElement(
+    "section",
+    { class: "card update-choice" },
+    createElement("h2", {}, `„${song.name}“ gibt es hier schon`),
+    createElement(
+      "div",
+      { class: "option-list update-options", role: "group", "aria-label": "Song aktualisieren" },
+      updateModes.map(([mode, label, detail]) =>
+        createElement(
+          "button",
+          {
+            type: "button",
+            class: "option",
+            disabled: state.isUpdateLoading || state.isChecking,
+            "aria-pressed": String(state.update?.mode === mode),
+            onclick: () => chooseUpdate(song, mode),
+          },
+          createElement("span", { class: "option-dot", "aria-hidden": "true" }),
+          createElement("span", { class: "option-text" }, createElement("span", { class: "option-label" }, label), createElement("span", { class: "option-detail" }, detail)),
+        ),
+      ),
+    ),
+    pendingReleaseAt ? createElement("p", { class: "warning-note" }, `Es wartet schon eine Änderung (Freigabe ${formatReleaseMoment(parseServerTime(pendingReleaseAt))}). Sie wird durch diese ersetzt.`) : null,
+    state.isUpdateLoading ? createElement("p", { class: "muted", role: "status" }, "Lade Song …") : null,
+    state.updateError ? createElement("p", { class: "form-error", role: "alert" }, state.updateError) : null,
+  );
 }
 
-function publisherLink(url, label) {
-  return h("a", { class: "button small", href: url, target: "_blank", rel: "noopener noreferrer" }, label);
+async function chooseUpdate(song, mode) {
+  state.isUpdateLoading = true;
+  state.updateError = null;
+  render();
+  try {
+    const existingSong = state.update?.songId === song.id ? state.update.existingSong : await loadExistingSong(song.id);
+    const isFirstChoice = state.update == null;
+    state.update = { mode, songId: song.id, existingSong };
+    if (isFirstChoice) state.publisher = { name: existingSong.publisher_name ?? "", url: existingSong.publisher_url ?? "" };
+  } catch (error) {
+    state.isUpdateLoading = false;
+    if (error instanceof SessionExpired) return;
+    state.updateError = "Song nicht geladen. Erneut versuchen.";
+    render();
+    return;
+  }
+  state.isUpdateLoading = false;
+  state.checkResult = null;
+  render();
 }
 
-function publisherCard() {
-  const nameError = h("p", { class: "form-error", role: "alert" });
-  const urlStatus = h("div", { class: "publisher-status" });
-  const showName = () => {
-    nameError.textContent = publisherName().error ?? "";
+// Schritt Noten
+function renderSheetMusicStep() {
+  const checkResult = state.checkResult;
+  const partsById = new Map(state.reference.parts.map((part) => [part.id, part]));
+  const instrumentsById = new Map(state.reference.instruments.map((instrument) => [instrument.id, instrument]));
+  const viewersByPartId = new Map();
+  for (const { part_id: partId, instrument_id: instrumentId } of state.reference.instrument_parts) {
+    if (!viewersByPartId.has(partId)) viewersByPartId.set(partId, []);
+    const instrument = instrumentsById.get(instrumentId);
+    if (instrument) viewersByPartId.get(partId).push(formatNameWithTransposition(instrument));
+  }
+  const sheetMusicByPath = new Map(checkResult.sheet_music.map((entry) => [entry.path, entry]));
+  const sheetMusicFiles = listActiveFiles().filter(
+    (entry) => entry.path.startsWith("Noten/") && !isIgnoredName(getBaseName(entry.path)),
+  );
+  const allRows = sortByName(sheetMusicFiles.map((entry) => ({ path: entry.path, status: getFileStatus(entry.path) })));
+  const filteredRows = filterRows(allRows);
+  const isUpdating = state.update != null;
+  const levelsById = new Map(state.reference.levels.map((level) => [level.id, level]));
+  const keptNames = listKeptExisting("sheetMusic").map((entry) => {
+    const part = partsById.get(entry.part_id);
+    const level = levelsById.get(entry.level_id);
+    const label = part ? formatNameWithTransposition(part) : `Stimme ${entry.part_id}`;
+    return level && level.name.toLowerCase() !== "normal" ? `${label} ${level.name}` : label;
+  });
+  return [
+    buildPageTitle("Noten", isUpdating ? summarizeChanges(checkResult.sheet_music, describeSheetMusicChange, sheetMusicFiles.length) : `${checkResult.sheet_music.length} von ${sheetMusicFiles.length} werden hochgeladen`),
+    buildMessagesBlock("sheetMusic", listStackMessages("sheetMusic")),
+    sheetMusicFiles.length === 0
+      ? createElement("section", { class: "card" }, createElement("p", { class: "muted" }, "Keine Noten"))
+      : createElement(
+          "section",
+          { class: "card" },
+          createElement(
+            "div",
+            { class: "section-head" },
+            createElement("h2", {}, "Dateien", createElement("span", { class: "count" }, String(sheetMusicFiles.length))),
+            buildFilterBar(allRows),
+          ),
+          buildBulkBar(sheetMusicFiles.map((entry) => entry.path)),
+          buildFilterEmptyNote(filteredRows),
+          createElement(
+            "div",
+            { class: "table-wrap" },
+            createElement(
+              "table",
+              { class: "file-table" },
+              createElement(
+                "thead",
+                {},
+                createElement(
+                  "tr",
+                  {},
+                  createElement("th", {}, ""),
+                  createElement("th", {}, "Datei"),
+                  isUpdating ? createElement("th", {}, "Änderung") : null,
+                  createElement("th", {}, "Stimme"),
+                  createElement("th", {}, "Stimmung"),
+                  createElement("th", {}, "Level"),
+                  createElement("th", {}, "Sichtbar für"),
+                ),
+              ),
+              filteredRows.map((row) => {
+                const sheetMusic = sheetMusicByPath.get(row.path);
+                const part = sheetMusic ? partsById.get(sheetMusic.part_id) : null;
+                const viewers = sheetMusic ? (viewersByPartId.get(sheetMusic.part_id) ?? []).sort((left, right) => left.localeCompare(right, "de")) : [];
+                return buildRowGroup(
+                  row.path,
+                  row.status,
+                  createElement(
+                    "tr",
+                    { class: sheetMusic ? "" : "unmatched" },
+                    createElement("td", {}, buildStatusIcon(row.status)),
+                    createElement("td", {}, buildFileName(row.path)),
+                    isUpdating ? createElement("td", {}, sheetMusic ? buildChangeTag(describeSheetMusicChange(sheetMusic)) : "–") : null,
+                    createElement("td", {}, part?.name ?? "–"),
+                    createElement("td", {}, part ? part.transposition || "–" : "–"),
+                    createElement("td", {}, sheetMusic?.level_name ?? "–"),
+                    createElement(
+                      "td",
+                      { class: viewers.length === 0 && sheetMusic ? "form-error" : "viewers-cell" },
+                      sheetMusic ? (viewers.length > 0 ? buildViewerList(viewers) : "niemand") : "–",
+                    ),
+                  ),
+                  isUpdating ? 7 : 6,
+                );
+              }),
+            ),
+          ),
+        ),
+    buildKeptCard("Noten nicht im Ordner, bleiben unverändert", keptNames),
+    buildPublisherCard(),
+    buildPageNavigation({ nextButton: buildNextButton() }),
+  ];
+}
+
+function buildViewerList(viewers) {
+  if (viewers.length <= viewerPreviewCount + 1) return viewers.join(", ");
+  return createElement(
+    "details",
+    { class: "viewers" },
+    createElement("summary", {}, viewers.slice(0, viewerPreviewCount).join(", "), createElement("span", { class: "tag" }, `+${viewers.length - viewerPreviewCount}`)),
+    createElement("p", {}, viewers.slice(viewerPreviewCount).join(", ")),
+  );
+}
+
+function buildPublisherCard() {
+  const nameError = createElement("p", { class: "form-error", role: "alert" });
+  const urlStatus = createElement("div", { class: "publisher-status" });
+  const showNameError = () => {
+    nameError.textContent = checkPublisherName().error ?? "";
   };
-  const showUrl = () => {
-    const url = publisherUrl();
-    if (url.error) {
-      urlStatus.replaceChildren(h("p", { class: "form-error", role: "alert" }, url.error));
-    } else if (url.value) {
-      urlStatus.replaceChildren(h("span", { class: "muted" }, "Führt zu: ", h("strong", {}, url.host)), publisherLink(url.value, "Link öffnen"));
+  const showUrlStatus = () => {
+    const urlResult = checkPublisherUrl();
+    if (urlResult.error) {
+      urlStatus.replaceChildren(createElement("p", { class: "form-error", role: "alert" }, urlResult.error));
+    } else if (urlResult.url) {
+      urlStatus.replaceChildren(createElement("span", { class: "muted" }, "Führt zu: ", createElement("strong", {}, urlResult.host)), buildPublisherLink(urlResult.url, "Link öffnen"));
     } else {
       urlStatus.replaceChildren();
     }
   };
-  const field = (id, label, input, status) => h("div", { class: "publisher-field" }, h("label", { for: id }, label), input, status);
-  const nameInput = h("input", {
+  const buildField = (id, label, input, statusElement) => createElement("div", { class: "publisher-field" }, createElement("label", { for: id }, label), input, statusElement);
+  const nameInput = createElement("input", {
     id: "publisher-name",
     type: "text",
     maxlength: String(maximumPublisherNameLength),
@@ -2189,11 +2239,11 @@ function publisherCard() {
     value: state.publisher.name,
     oninput: (event) => {
       state.publisher.name = event.target.value;
-      showName();
+      showNameError();
       refreshStatus();
     },
   });
-  const urlInput = h("input", {
+  const urlInput = createElement("input", {
     id: "publisher-url",
     type: "url",
     placeholder: "https://…",
@@ -2203,234 +2253,660 @@ function publisherCard() {
     value: state.publisher.url,
     oninput: (event) => {
       state.publisher.url = event.target.value;
-      showUrl();
+      showUrlStatus();
       refreshStatus();
     },
   });
-  showName();
-  showUrl();
-  return h(
+  showNameError();
+  showUrlStatus();
+  return createElement(
     "section",
     { class: "card" },
-    h("h2", {}, "Verlagsnoten", h("span", { class: "count" }, "Optional")),
-    h(
+    createElement("h2", {}, "Verlagsnoten", createElement("span", { class: "count" }, "Optional")),
+    createElement(
       "div",
       { class: "publisher-fields" },
-      field("publisher-name", "Verlag", nameInput, nameError),
-      field("publisher-url", "Link zu den Noten", urlInput, urlStatus),
+      buildField("publisher-name", "Verlag", nameInput, nameError),
+      buildField("publisher-url", "Link zu den Noten", urlInput, urlStatus),
     ),
   );
 }
 
-function renderSheetMusicStep() {
-  const result = state.result;
-  const partsById = new Map(state.reference.parts.map((part) => [part.id, part]));
-  const instrumentsById = new Map(state.reference.instruments.map((instrument) => [instrument.id, instrument]));
-  const viewersByPart = new Map();
-  for (const { part_id, instrument_id } of state.reference.instrument_parts) {
-    if (!viewersByPart.has(part_id)) viewersByPart.set(part_id, []);
-    const instrument = instrumentsById.get(instrument_id);
-    if (instrument) viewersByPart.get(part_id).push(instrumentLabel(instrument));
-  }
-  const sheetByPath = new Map(result.sheet_music.map((entry) => [entry.path, entry]));
-  const files = activeFiles().filter(
-    (entry) => entry.path.startsWith("Noten/") && !isIgnoredName(basename(entry.path)),
+function refreshStatus() {
+  root.querySelector(".topbar")?.replaceWith(buildHeader(true));
+  root.querySelector(".page-nav")?.children[1]?.replaceWith(buildStepNote() ?? createElement("span"));
+  saveDraft();
+}
+
+// Schritt Playbacks
+function renderPlaybacksStep() {
+  const checkResult = state.checkResult;
+  const playbackByPath = new Map(checkResult.playbacks.map((entry) => [entry.path, entry]));
+  const playbackFiles = listActiveFiles().filter(
+    (entry) =>
+      entry.path.startsWith("Playbacks/") &&
+      entry.path.split("/").length === 2 &&
+      !isIgnoredName(getBaseName(entry.path)),
   );
-  const allRows = sortByName(files.map((entry) => ({ path: entry.path, status: fileStatus(entry.path) })));
-  const rows = filterRows(allRows);
-  const updating = state.update != null;
-  const levelsById = new Map(state.reference.levels.map((level) => [level.id, level]));
-  const keptNames = keptExisting("sheetMusic").map((entry) => {
-    const part = partsById.get(entry.part_id);
-    const level = levelsById.get(entry.level_id);
-    const label = part ? instrumentLabel(part) : `Stimme ${entry.part_id}`;
-    return level && level.name.toLowerCase() !== "normal" ? `${label} ${level.name}` : label;
+  const allPlaybackRows = sortByName(playbackFiles.map((entry) => ({ path: entry.path, status: getFileStatus(entry.path) })));
+  const filteredPlaybackRows = filterRows(allPlaybackRows);
+  const countInFiles = listActiveFiles().filter((entry) => {
+    const segments = entry.path.split("/");
+    return segments[0] === "Playbacks" && segments[1] === "Einzaehler" && segments.length === 3 && !isIgnoredName(segments[2]);
   });
+  const allCountInRows = sortByName(countInFiles.map((entry) => ({ path: entry.path, status: getFileStatus(entry.path) })));
+  const filteredCountInRows = filterRows(allCountInRows);
+  const filterBar = buildFilterBar([...allPlaybackRows, ...allCountInRows]);
+  const isFiltering = (state.listFilterByStep.get(state.step) ?? "all") !== "all";
+  const countInByPath = new Map(checkResult.count_ins.map((countIn) => [countIn.path, countIn]));
+  const playbackPathsByCountIn = new Map();
+  for (const playback of checkResult.playbacks) {
+    for (const rehearsalMark of playback.letters) {
+      if (!playbackPathsByCountIn.has(rehearsalMark.count_in)) playbackPathsByCountIn.set(rehearsalMark.count_in, new Set());
+      playbackPathsByCountIn.get(rehearsalMark.count_in).add(playback.path);
+    }
+  }
+  const isUpdating = state.update != null;
+  const keptVariants = listKeptExisting("playbacks").map((entry) => entry.type);
+  const keptCountIns = listKeptExisting("countIns").map((entry) => entry.name);
   return [
-    pageTitle("Noten", updating ? changeSubtitle(result.sheet_music, sheetChange, files.length) : `${result.sheet_music.length} von ${files.length} werden hochgeladen`),
-    messagesBlock("sheetMusic", stackMessagesFor("sheetMusic")),
-    files.length === 0
-      ? h("section", { class: "card" }, h("p", { class: "muted" }, "Keine Noten"))
-      : h(
+    buildPageTitle(
+      "Playbacks",
+      isUpdating ? summarizeChanges(checkResult.playbacks, describePlaybackChange, playbackFiles.length) : `${checkResult.playbacks.length} von ${playbackFiles.length} werden hochgeladen`,
+    ),
+    buildMessagesBlock("playbacks", listStackMessages("playbacks")),
+    filterBar ? createElement("div", { class: "toolbar" }, filterBar) : null,
+    buildFilterEmptyNote([...filteredPlaybackRows, ...filteredCountInRows]),
+    playbackFiles.length === 0
+      ? createElement("section", { class: "card" }, createElement("p", { class: "muted" }, "Keine Playbacks"))
+      : isFiltering && filteredPlaybackRows.length === 0
+        ? null
+        : createElement(
           "section",
           { class: "card" },
-          h(
+          createElement(
             "div",
             { class: "section-head" },
-            h("h2", {}, "Dateien", h("span", { class: "count" }, String(files.length))),
-            filterBar(allRows),
+            createElement("h2", {}, "Playbacks", createElement("span", { class: "count" }, String(playbackFiles.length))),
+            createElement(
+              "label",
+              { class: "check small" },
+              createElement("input", {
+                type: "checkbox",
+                class: "switch",
+                role: "switch",
+                checked: state.shouldPlayUnderCountIn,
+                onchange: (event) => {
+                  state.shouldPlayUnderCountIn = event.target.checked;
+                },
+              }),
+              "Playback unter dem Einzähler mitspielen",
+            ),
           ),
-          bulkBar(files.map((entry) => entry.path)),
-          filterEmpty(rows),
-          h(
+          buildBulkBar(playbackFiles.map((entry) => entry.path)),
+          createElement(
+            "div",
+            { class: "playback-list" },
+            filteredPlaybackRows.map((row, index) => {
+              const playback = playbackByPath.get(row.path);
+              return createElement(
+                "article",
+                { class: `playback ${row.status}` },
+                createElement(
+                  "div",
+                  { class: "playback-head" },
+                  createElement(
+                    "div",
+                    { class: "playback-title" },
+                    buildStatusIcon(row.status),
+                    createElement("div", {}, createElement("h3", {}, playback ? playback.type : getBaseName(resolveRenamedPath(row.path))), createElement("div", { class: "playback-file" }, buildFileName(row.path))),
+                  ),
+                  playback
+                    ? createElement(
+                        "span",
+                        { class: "playback-meta" },
+                        buildChangeTag(isUpdating ? describePlaybackChange(playback) : null),
+                        `${formatDuration(playback.duration_ms)} · ${formatCount(playback.letters.length, "Buchstabe", "Buchstaben")}`,
+                      )
+                    : createElement("span", { class: "tag" }, "Wird nicht hochgeladen"),
+                ),
+                buildInlineMessages(row.path),
+                playback
+                  ? [
+                      createElement("div", { class: "player" }, buildPlayerControls(playback.path, playback.duration_ms), buildTimeline(playback)),
+                      playback.letters.length > 0
+                        ? createElement(
+                            "details",
+                            { class: "letters" },
+                            createElement("summary", {}, "Buchstaben anzeigen"),
+                            createElement(
+                              "table",
+                              {},
+                              createElement("thead", {}, createElement("tr", {}, createElement("th", {}, "Buchstabe"), createElement("th", {}, "Zeit"), createElement("th", {}, "Einzähler"))),
+                              createElement(
+                                "tbody",
+                                {},
+                                playback.letters.map((rehearsalMark) =>
+                                  createElement("tr", {}, createElement("td", {}, buildRehearsalMarkLabel(rehearsalMark.name)), createElement("td", { class: "path" }, formatPosition(rehearsalMark.position_ms)), createElement("td", {}, rehearsalMark.count_in)),
+                                ),
+                              ),
+                            ),
+                          )
+                        : null,
+                      createElement("div", { class: "playback-footer" }, buildInstrumentPicker(playback, index)),
+                    ]
+                  : null,
+              );
+            }),
+          ),
+        ),
+    countInFiles.length > 0 && !(isFiltering && filteredCountInRows.length === 0)
+      ? createElement(
+          "section",
+          { class: "card" },
+          createElement("div", { class: "section-head" }, createElement("h2", {}, "Einzähler", createElement("span", { class: "count" }, String(countInFiles.length)))),
+          buildBulkBar(countInFiles.map((entry) => entry.path)),
+          createElement(
             "div",
             { class: "table-wrap" },
-            h(
+            createElement(
               "table",
               { class: "file-table" },
-              h(
+              createElement(
                 "thead",
                 {},
-                h(
+                createElement(
                   "tr",
                   {},
-                  h("th", {}, ""),
-                  h("th", {}, "Datei"),
-                  updating ? h("th", {}, "Änderung") : null,
-                  h("th", {}, "Stimme"),
-                  h("th", {}, "Stimmung"),
-                  h("th", {}, "Level"),
-                  h("th", {}, "Sichtbar für"),
+                  createElement("th", {}, ""),
+                  createElement("th", {}, ""),
+                  createElement("th", {}, "Name"),
+                  isUpdating ? createElement("th", {}, "Änderung") : null,
+                  createElement("th", {}, "Länge"),
+                  createElement("th", {}, "Genutzt von"),
+                  createElement("th", {}, "Datei"),
                 ),
               ),
-              rows.map((row) => {
-                const sheet = sheetByPath.get(row.path);
-                const part = sheet ? partsById.get(sheet.part_id) : null;
-                const viewers = sheet ? (viewersByPart.get(sheet.part_id) ?? []).sort((left, right) => left.localeCompare(right, "de")) : [];
-                return rowGroup(
+              filteredCountInRows.map((row) => {
+                const countIn = countInByPath.get(row.path);
+                return buildRowGroup(
                   row.path,
                   row.status,
-                  h(
+                  createElement(
                     "tr",
-                    { class: sheet ? "" : "unmatched" },
-                    h("td", {}, statusIcon(row.status)),
-                    h("td", {}, fileName(row.path)),
-                    updating ? h("td", {}, sheet ? changeTag(sheetChange(sheet)) : "–") : null,
-                    h("td", {}, part?.name ?? "–"),
-                    h("td", {}, part ? part.transposition || "–" : "–"),
-                    h("td", {}, sheet?.level_name ?? "–"),
-                    h(
+                    { class: countIn ? "" : "unmatched" },
+                    createElement("td", {}, buildStatusIcon(row.status)),
+                    createElement(
                       "td",
-                      { class: viewers.length === 0 && sheet ? "form-error" : "viewers-cell" },
-                      sheet ? (viewers.length > 0 ? viewerList(viewers) : "niemand") : "–",
+                      {},
+                      countIn
+                        ? createElement("button", { class: "play-button small", type: "button", "data-player": countIn.path, "aria-label": "Abspielen", onclick: () => togglePlayer(countIn.path) }, "▶")
+                        : null,
                     ),
+                    createElement("td", {}, countIn ? createElement("strong", {}, countIn.name) : "–"),
+                    isUpdating ? createElement("td", {}, countIn ? buildChangeTag(describeCountInChange(countIn)) : "–") : null,
+                    createElement("td", {}, countIn ? `${(countIn.duration_ms / 1000).toFixed(1).replace(".", ",")} s` : "–"),
+                    createElement("td", {}, countIn ? formatCount(playbackPathsByCountIn.get(countIn.name)?.size ?? 0, "Playback", "Playbacks") : "–"),
+                    createElement("td", {}, buildFileName(row.path)),
                   ),
-                  updating ? 7 : 6,
+                  isUpdating ? 7 : 6,
                 );
               }),
             ),
           ),
-        ),
-    keptCard("Noten nicht im Ordner, bleiben unverändert", keptNames),
-    publisherCard(),
-    pageNavigation({ next: nextButton() }),
+        )
+      : null,
+    buildKeptCard("Playbacks nicht im Ordner, bleiben unverändert", keptVariants),
+    buildKeptCard("Einzähler nicht im Ordner, bleiben unverändert", keptCountIns),
+    buildPageNavigation({ nextButton: buildNextButton() }),
   ];
 }
 
-const decodedPlaybackLimit = 3;
-const startDelaySeconds = 0.05;
-const underCountInVolume = 0.3;
-const volumeRampSeconds = 0.02;
-
-const player = {
-  path: null,
-  position: 0,
-  countIn: null,
-  playing: false,
-  loading: false,
-  startedAt: 0,
-  countInStartedAt: 0,
-  countInEndsAt: 0,
-  sources: [],
-  request: 0,
-  frame: null,
-};
-
-const decodedAudio = new Map();
-
-function isCountInPath(path) {
-  return path.split("/")[1] === "Einzaehler";
+function buildPlayerControls(path, duration) {
+  return createElement(
+    "div",
+    { class: "player-controls" },
+    createElement("button", { class: "play-button", type: "button", "data-player": path, "aria-label": "Abspielen", onclick: () => togglePlayer(path) }, "▶"),
+    createElement("span", { class: "player-time", "data-player": path, "data-duration": String(duration) }, `0:00 / ${formatDuration(duration)}`),
+  );
 }
 
-const textEncodings = ["latin1", "utf-16", "utf-16be", "utf-8"];
-const mpegSampleRates = { 0: [11025, 12000, 8000], 2: [22050, 24000, 16000], 3: [44100, 48000, 32000] };
-
-function bigEndian(bytes, offset, length) {
-  let value = 0;
-  for (let index = 0; index < length; index++) value = value * 256 + bytes[offset + index];
-  return value;
+function buildTimeline(playback) {
+  const duration = Math.max(playback.duration_ms, 1);
+  const formatPercent = (milliseconds) => `${((Math.min(milliseconds, duration) / duration) * 100).toFixed(3)}%`;
+  const rehearsalMarks = playback.letters;
+  let isAfterJumpMark = false;
+  const segments = rehearsalMarks.map((rehearsalMark, index) => {
+    if (jumpMarks.has(rehearsalMark.name)) isAfterJumpMark = true;
+    const endPosition = rehearsalMarks[index + 1]?.position_ms ?? duration;
+    return createElement("div", {
+      class: `timeline-segment${index % 2 === 1 ? " alternate" : ""}${isAfterJumpMark ? " jump" : ""}`,
+      style: `left: ${formatPercent(rehearsalMark.position_ms)}; width: calc(${formatPercent(endPosition)} - ${formatPercent(rehearsalMark.position_ms)})`,
+      title: `${rehearsalMark.name} · ${formatPosition(rehearsalMark.position_ms)} bis ${formatPosition(endPosition)} · Einzähler ${rehearsalMark.count_in}`,
+    });
+  });
+  const ticks = computeTimelineTicks(duration);
+  return createElement(
+    "div",
+    {
+      class: "timeline",
+      style: `--lanes: ${rehearsalMarks.length > 0 ? 1 : 0}`,
+      "data-player": playback.path,
+      "data-duration": String(duration),
+      "aria-label": rehearsalMarks.length > 0 ? `Buchstaben: ${rehearsalMarks.map((rehearsalMark) => rehearsalMark.name).join(", ")}` : "Keine Buchstaben",
+    },
+    createElement(
+      "div",
+      { class: "timeline-marks" },
+      rehearsalMarks.map((rehearsalMark) =>
+        createElement(
+          "button",
+          {
+            type: "button",
+            class: `timeline-mark${getOwnValue(rehearsalMarkSymbols, rehearsalMark.name) ? " jump" : ""}`,
+            style: `left: ${formatPercent(rehearsalMark.position_ms)}`,
+            "data-fraction": String(Math.min(rehearsalMark.position_ms / duration, 1)),
+            "data-position": String(rehearsalMark.position_ms),
+            title: `${rehearsalMark.name} · ${formatPosition(rehearsalMark.position_ms)} · Einzähler ${rehearsalMark.count_in}`,
+            "aria-label": `Ab ${rehearsalMark.name} abspielen (${formatPosition(rehearsalMark.position_ms)})`,
+            onclick: () => playFromRehearsalMark(playback.path, rehearsalMark),
+          },
+          buildRehearsalMarkLabel(rehearsalMark.name),
+        ),
+      ),
+    ),
+    createElement(
+      "div",
+      {
+        class: "timeline-track",
+        onclick: (event) => {
+          const bounds = event.currentTarget.getBoundingClientRect();
+          seekPlayer(playback.path, Math.max(0, Math.min(1, (event.clientX - bounds.left) / bounds.width)) * duration);
+        },
+      },
+      segments,
+      createElement("div", { class: "timeline-progress", hidden: true }),
+      createElement("div", { class: "timeline-playhead", hidden: true }),
+    ),
+    createElement(
+      "div",
+      { class: "timeline-axis", "aria-hidden": "true" },
+      ticks.map((time, index) =>
+        createElement(
+          "span",
+          {
+            class: `timeline-tick${index === 0 ? " start" : index === ticks.length - 1 ? " end" : ""}`,
+            style: `left: ${formatPercent(time)}`,
+          },
+          formatDuration(time),
+        ),
+      ),
+    ),
+  );
 }
 
-function synchsafe(bytes, offset) {
-  return (bytes[offset] << 21) | (bytes[offset + 1] << 14) | (bytes[offset + 2] << 7) | bytes[offset + 3];
+function computeTimelineTicks(durationMilliseconds) {
+  const durationSeconds = durationMilliseconds / 1000;
+  const tickIntervalSeconds = [10, 15, 30, 60, 120, 300].find((candidate) => durationSeconds / candidate <= 8) ?? 600;
+  const ticks = [];
+  for (let tickSeconds = 0; tickSeconds * 1000 < durationMilliseconds * 0.93; tickSeconds += tickIntervalSeconds) ticks.push(tickSeconds * 1000);
+  ticks.push(durationMilliseconds);
+  return ticks;
 }
 
-function mpegSampleRate(bytes, from) {
-  for (let offset = from; offset + 3 < bytes.length; offset++) {
-    if (bytes[offset] !== 0xff || (bytes[offset + 1] & 0xe0) !== 0xe0) continue;
-    const rates = mpegSampleRates[(bytes[offset + 1] >> 3) & 3];
-    const rate = rates?.[(bytes[offset + 2] >> 2) & 3];
-    if (rate) return rate;
+function playFromRehearsalMark(path, rehearsalMark) {
+  const countIn = state.checkResult?.count_ins.find((candidate) => candidate.name === rehearsalMark.count_in);
+  if (!countIn) {
+    selectPlayback(path, rehearsalMark.position_ms);
+  } else if (rehearsalMark.position_ms <= countIn.duration_ms) {
+    selectPlayback(path, 0);
+  } else {
+    selectPlayback(path, rehearsalMark.position_ms, { name: countIn.name, path: countIn.path, rehearsalMarkPosition: rehearsalMark.position_ms, offsetSeconds: 0 });
   }
-  return null;
+  startPlayback();
 }
 
-function itunesGaplessText(bytes, version, tagEnd, offset) {
-  const headerLength = version === 2 ? 6 : 10;
-  const idLength = version === 2 ? 3 : 4;
-  const commentId = version === 2 ? "COM" : "COMM";
-  while (offset + headerLength <= tagEnd) {
-    const id = String.fromCharCode(...bytes.subarray(offset, offset + idLength));
-    if (!/^[A-Z0-9]+$/.test(id)) return null;
-    const size =
-      version === 2 ? bigEndian(bytes, offset + 3, 3) : version === 4 ? synchsafe(bytes, offset + 4) : bigEndian(bytes, offset + 4, 4);
-    const body = bytes.subarray(offset + headerLength, Math.min(offset + headerLength + size, tagEnd));
-    offset += headerLength + size;
-    if (id !== commentId || body.length < 5) continue;
-    const encoding = textEncodings[body[0]];
-    if (!encoding) continue;
-    const [description, ...rest] = new TextDecoder(encoding).decode(body.subarray(4)).split("\0");
-    if (description.replace(/^﻿/, "") === "iTunSMPB") return rest.join(" ").replace(/﻿/g, "");
+function seekPlayer(path, position) {
+  const shouldContinuePlaying = player.isPlaying || player.isLoading;
+  selectPlayback(path, position);
+  if (shouldContinuePlaying) startPlayback();
+  else updatePlayer();
+}
+
+function buildRehearsalMarkLabel(name) {
+  const symbol = getOwnValue(rehearsalMarkSymbols, name);
+  return createElement(
+    "span",
+    { class: `mark${symbol ? " jump" : ""}`, title: symbol ? name : null },
+    symbol ? [createElement("span", { class: `mark-symbol ${symbol}`, "aria-hidden": "true" }), createElement("span", { class: "visually-hidden" }, name)] : name,
+  );
+}
+
+function buildInstrumentPicker(playback, index) {
+  const visibility = state.visibilityByPath.get(playback.path);
+  const instruments = [...state.reference.instruments].sort((left, right) =>
+    formatNameWithTransposition(left).localeCompare(formatNameWithTransposition(right), "de"),
+  );
+  const selectedNames = instruments.filter((instrument) => visibility.ids.has(instrument.id)).map(formatNameWithTransposition);
+  const isInvalid = visibility.mode !== "all" && visibility.ids.size === 0;
+  const isOpen = isInvalid || state.openPickerPaths.has(playback.path);
+  const summary =
+    visibility.mode === "all"
+      ? "alle"
+      : visibility.mode === "only"
+        ? selectedNames.join(", ") || "–"
+        : `alle außer ${selectedNames.join(", ") || "–"}`;
+  const toggleOpen = () => {
+    if (state.openPickerPaths.has(playback.path)) state.openPickerPaths.delete(playback.path);
+    else state.openPickerPaths.add(playback.path);
+    render();
+  };
+  const modes = [
+    ["all", "Alle"],
+    ["only", "Nur für …"],
+    ["except", "Alle außer …"],
+  ];
+  return createElement(
+    "div",
+    { class: `picker${isOpen ? " open" : ""}` },
+    createElement(
+      "div",
+      { class: "picker-summary" },
+      createElement("span", { class: "muted" }, "Sichtbar für: "),
+      createElement("strong", {}, summary),
+      visibility.source === "type" ? createElement("span", { class: "tag" }, "automatisch") : null,
+      isInvalid ? null : createElement("button", { class: "link", type: "button", onclick: toggleOpen }, isOpen ? "Fertig" : "Ändern"),
+    ),
+    isOpen
+      ? [
+          createElement(
+            "div",
+            { class: "segmented", role: "radiogroup", "aria-label": "Sichtbar für" },
+            modes.map(([mode, label]) =>
+              createElement(
+                "label",
+                { class: visibility.mode === mode ? "selected" : "" },
+                createElement("input", {
+                  type: "radio",
+                  name: `mode-${index}`,
+                  value: mode,
+                  checked: visibility.mode === mode,
+                  onchange: () => {
+                    visibility.mode = mode;
+                    visibility.source = "user";
+                    render();
+                  },
+                }),
+                label,
+              ),
+            ),
+          ),
+          visibility.mode === "all"
+            ? null
+            : [
+                isInvalid ? createElement("p", { class: "form-error" }, "Instrument wählen") : null,
+                createElement("input", {
+                  type: "search",
+                  class: "instrument-search",
+                  placeholder: "Suchen …",
+                  "aria-label": "Instrument suchen",
+                  oninput: (event) => {
+                    const query = event.target.value.trim().toLowerCase();
+                    for (const chip of event.target.parentElement.querySelectorAll(".instrument-chips .chip")) {
+                      chip.hidden = query !== "" && !chip.textContent.toLowerCase().includes(query);
+                    }
+                  },
+                }),
+                createElement(
+                  "div",
+                  { class: "chips instrument-chips" },
+                  instruments.map((instrument) =>
+                    createElement(
+                      "button",
+                      {
+                        class: "chip",
+                        type: "button",
+                        "aria-pressed": String(visibility.ids.has(instrument.id)),
+                        onclick: () => {
+                          if (visibility.ids.has(instrument.id)) visibility.ids.delete(instrument.id);
+                          else visibility.ids.add(instrument.id);
+                          visibility.source = "user";
+                          render();
+                        },
+                      },
+                      formatNameWithTransposition(instrument),
+                    ),
+                  ),
+                ),
+              ],
+        ]
+      : null,
+  );
+}
+
+// Player
+function togglePlayer(path) {
+  if (player.path === path && (player.isPlaying || player.isLoading)) {
+    pausePlayback();
+    return;
   }
-  return null;
+  if (player.path !== path) selectPlayback(path, 0);
+  startPlayback();
 }
 
-function gaplessInfo(bytes) {
-  if (bytes.length < 10 || bytes[0] !== 0x49 || bytes[1] !== 0x44 || bytes[2] !== 0x33) return null;
-  const version = bytes[3];
-  if (version < 2 || version > 4) return null;
-  const tagEnd = Math.min(bytes.length, 10 + synchsafe(bytes, 6));
-  let offset = 10;
-  if (version > 2 && bytes[5] & 0x40) offset += version === 4 ? synchsafe(bytes, 10) : 4 + bigEndian(bytes, 10, 4);
-  const text = itunesGaplessText(bytes, version, tagEnd, offset);
-  const fields = text?.trim().split(/\s+/).map((field) => parseInt(field, 16));
-  const sampleRate = mpegSampleRate(bytes, tagEnd);
-  if (!fields || fields.length < 4 || fields.slice(1, 4).some(Number.isNaN) || !sampleRate || fields[3] <= 0) return null;
-  return { padding: fields[2] / sampleRate, valid: fields[3] / sampleRate };
+function pausePlayback() {
+  if (player.isPlaying && isCountInRunning()) {
+    player.position = Math.min(getCurrentPosition(), player.countIn.rehearsalMarkPosition);
+    player.countIn.offsetSeconds += Math.max(0, getAudioContext().currentTime - player.countInStartedAt);
+  } else if (player.isPlaying) {
+    player.position = getCurrentPosition();
+    player.countIn = null;
+  }
+  player.generation++;
+  stopSources();
+  player.isPlaying = false;
+  player.isLoading = false;
+  updatePlayer();
 }
 
-function playableRange(buffer, gapless) {
-  if (!gapless || Math.abs(buffer.duration - gapless.valid) < 0.01) return { buffer, start: 0, end: buffer.duration };
-  const end = Math.max(0, buffer.duration - gapless.padding);
-  return { buffer, start: Math.max(0, end - gapless.valid), end };
+/** Gibt die aktuelle Wiedergabeposition in Millisekunden zurück */
+function getCurrentPosition() {
+  if (!player.isPlaying) return player.position;
+  return player.position + Math.max(0, getAudioContext().currentTime - player.startedAt) * 1000;
 }
 
-async function decodeWithGaplessInfo(file) {
-  const bytes = await file.arrayBuffer();
-  const gapless = gaplessInfo(new Uint8Array(bytes));
-  return playableRange(await audioContext().decodeAudioData(bytes), gapless);
+/** Prüft, ob der Einzähler gerade läuft oder beim nächsten Start noch kommt */
+function isCountInRunning() {
+  return player.countIn != null && (!player.isPlaying || getAudioContext().currentTime < player.countInEndsAt);
+}
+
+async function startPlayback() {
+  const generation = ++player.generation;
+  const audioContext = getAudioContext();
+  stopSources();
+  player.isPlaying = false;
+  player.isLoading = true;
+  updatePlayer();
+  let decodedRanges;
+  try {
+    decodedRanges = await Promise.all([
+      decodeAudio(player.path),
+      player.countIn ? decodeAudio(player.countIn.path) : null,
+      audioContext.resume(),
+    ]);
+  } catch {
+    if (generation === player.generation) {
+      player.isLoading = false;
+      updatePlayer();
+    }
+    return;
+  }
+  if (generation !== player.generation) return;
+  const [playbackRange, countInRange] = decodedRanges;
+  const startTime = audioContext.currentTime + startDelaySeconds;
+  let playbackStartTime = startTime;
+  let playbackOutput = audioContext.destination;
+  if (countInRange) {
+    const remainingSeconds = Math.max(0, countInRange.end - countInRange.start - player.countIn.offsetSeconds);
+    const leadSeconds = state.shouldPlayUnderCountIn ? Math.min(remainingSeconds, player.countIn.rehearsalMarkPosition / 1000) : 0;
+    startSource(countInRange, startTime, player.countIn.offsetSeconds, null);
+    playbackStartTime = startTime + remainingSeconds - leadSeconds;
+    player.position = player.countIn.rehearsalMarkPosition - leadSeconds * 1000;
+    player.countInEndsAt = startTime + remainingSeconds;
+    if (leadSeconds > 0) {
+      const gainNode = audioContext.createGain();
+      gainNode.gain.setValueAtTime(underCountInVolume, playbackStartTime);
+      gainNode.gain.setValueAtTime(underCountInVolume, player.countInEndsAt);
+      gainNode.gain.linearRampToValueAtTime(1, player.countInEndsAt + volumeRampSeconds);
+      gainNode.connect(audioContext.destination);
+      player.sources.push(gainNode);
+      playbackOutput = gainNode;
+    }
+  }
+  startSource(playbackRange, playbackStartTime, player.position / 1000, onPlaybackEnded, playbackOutput);
+  player.countInStartedAt = startTime;
+  player.startedAt = playbackStartTime;
+  player.isLoading = false;
+  player.isPlaying = true;
+  animatePlayer();
 }
 
 function decodeAudio(path) {
   const entry = state.files.find((candidate) => candidate.path === path);
   if (!entry) return Promise.reject(new Error("missing file"));
-  const known = decodedAudio.get(path);
-  if (known && known.file === entry.file) {
+  const cachedDecoding = decodedAudio.get(path);
+  if (cachedDecoding && cachedDecoding.file === entry.file) {
     decodedAudio.delete(path);
-    decodedAudio.set(path, known);
-    return known.promise;
+    decodedAudio.set(path, cachedDecoding);
+    return cachedDecoding.promise;
   }
-  const promise = decodeWithGaplessInfo(entry.file);
-  const decoded = { file: entry.file, promise };
-  decodedAudio.set(path, decoded);
+  const promise = decodeTrimmedAudio(entry.file);
+  const decoding = { file: entry.file, promise };
+  decodedAudio.set(path, decoding);
   promise.catch(() => {
-    if (decodedAudio.get(path) === decoded) decodedAudio.delete(path);
+    if (decodedAudio.get(path) === decoding) decodedAudio.delete(path);
   });
   const playbackPaths = [...decodedAudio.keys()].filter((candidate) => !isCountInPath(candidate));
-  for (const oldPath of playbackPaths.slice(0, Math.max(0, playbackPaths.length - decodedPlaybackLimit))) {
+  for (const oldPath of playbackPaths.slice(0, Math.max(0, playbackPaths.length - maximumDecodedPlaybacks))) {
     decodedAudio.delete(oldPath);
   }
   return promise;
+}
+
+/** Prüft, ob [path] im Ordner der Einzähler liegt */
+function isCountInPath(path) {
+  return path.split("/")[1] === "Einzaehler";
+}
+
+async function decodeTrimmedAudio(file) {
+  const bytes = await file.arrayBuffer();
+  const gaplessLengths = readGaplessLengths(new Uint8Array(bytes));
+  return computePlayableRange(await getAudioContext().decodeAudioData(bytes), gaplessLengths);
+}
+
+function readGaplessLengths(bytes) {
+  if (bytes.length < 10 || bytes[0] !== 0x49 || bytes[1] !== 0x44 || bytes[2] !== 0x33) return null;
+  const version = bytes[3];
+  if (version < 2 || version > 4) return null;
+  const tagEnd = Math.min(bytes.length, 10 + readSynchsafe(bytes, 6));
+  let frameOffset = 10;
+  if (version > 2 && bytes[5] & 0x40) frameOffset += version === 4 ? readSynchsafe(bytes, 10) : 4 + readBigEndian(bytes, 10, 4);
+  const gaplessText = findItunesGaplessText(bytes, version, tagEnd, frameOffset);
+  const fields = gaplessText?.trim().split(/\s+/).map((field) => parseInt(field, 16));
+  const sampleRate = findMpegSampleRate(bytes, tagEnd);
+  if (!fields || fields.length < 4 || fields.slice(1, 4).some(Number.isNaN) || !sampleRate || fields[3] <= 0) return null;
+  return { paddingSeconds: fields[2] / sampleRate, validSeconds: fields[3] / sampleRate };
+}
+
+/** Liest die Synchsafe-Zahl der ID3-Tags (7 Bit je Byte) ab [offset] */
+function readSynchsafe(bytes, offset) {
+  return (bytes[offset] << 21) | (bytes[offset + 1] << 14) | (bytes[offset + 2] << 7) | bytes[offset + 3];
+}
+
+function readBigEndian(bytes, offset, length) {
+  let value = 0;
+  for (let index = 0; index < length; index++) value = value * 256 + bytes[offset + index];
+  return value;
+}
+
+function findItunesGaplessText(bytes, version, tagEnd, frameOffset) {
+  const headerLength = version === 2 ? 6 : 10;
+  const idLength = version === 2 ? 3 : 4;
+  const commentId = version === 2 ? "COM" : "COMM";
+  while (frameOffset + headerLength <= tagEnd) {
+    const frameId = String.fromCharCode(...bytes.subarray(frameOffset, frameOffset + idLength));
+    if (!/^[A-Z0-9]+$/.test(frameId)) return null;
+    const frameSize =
+      version === 2 ? readBigEndian(bytes, frameOffset + 3, 3) : version === 4 ? readSynchsafe(bytes, frameOffset + 4) : readBigEndian(bytes, frameOffset + 4, 4);
+    const frameBody = bytes.subarray(frameOffset + headerLength, Math.min(frameOffset + headerLength + frameSize, tagEnd));
+    frameOffset += headerLength + frameSize;
+    if (frameId !== commentId || frameBody.length < 5) continue;
+    const encoding = id3TextEncodings[frameBody[0]];
+    if (!encoding) continue;
+    const [description, ...rest] = new TextDecoder(encoding).decode(frameBody.subarray(4)).split("\0");
+    if (description.replace(/^﻿/, "") === "iTunSMPB") return rest.join(" ").replace(/﻿/g, "");
+  }
+  return null;
+}
+
+function findMpegSampleRate(bytes, startOffset) {
+  for (let offset = startOffset; offset + 3 < bytes.length; offset++) {
+    if (bytes[offset] !== 0xff || (bytes[offset + 1] & 0xe0) !== 0xe0) continue;
+    const sampleRates = mpegSampleRates[(bytes[offset + 1] >> 3) & 3];
+    const sampleRate = sampleRates?.[(bytes[offset + 2] >> 2) & 3];
+    if (sampleRate) return sampleRate;
+  }
+  return null;
+}
+
+function computePlayableRange(buffer, gaplessLengths) {
+  if (!gaplessLengths || Math.abs(buffer.duration - gaplessLengths.validSeconds) < 0.01) return { buffer, start: 0, end: buffer.duration };
+  const end = Math.max(0, buffer.duration - gaplessLengths.paddingSeconds);
+  return { buffer, start: Math.max(0, end - gaplessLengths.validSeconds), end };
+}
+
+function startSource(playableRange, startTime, rangeOffsetSeconds, onEnded, output = getAudioContext().destination) {
+  const audioContext = getAudioContext();
+  const source = audioContext.createBufferSource();
+  source.buffer = playableRange.buffer;
+  source.connect(output);
+  source.onended = onEnded;
+  const bufferOffsetSeconds = Math.min(playableRange.start + rangeOffsetSeconds, playableRange.end);
+  source.start(startTime, bufferOffsetSeconds, Math.max(0, playableRange.end - bufferOffsetSeconds));
+  player.sources.push(source);
+}
+
+/** Setzt das Playback nach seinem Ende auf den Anfang zurück */
+function onPlaybackEnded() {
+  selectPlayback(player.path, 0);
+  updatePlayer();
+}
+
+function animatePlayer() {
+  if (player.animationFrame != null) return;
+  const drawFrame = () => {
+    player.animationFrame = null;
+    if (!player.isPlaying) return;
+    updatePlayer();
+    player.animationFrame = requestAnimationFrame(drawFrame);
+  };
+  drawFrame();
+}
+
+/** Hält die Wiedergabe an und hebt die Auswahl des Playbacks auf */
+function stopPlayer() {
+  selectPlayback(null, 0);
+  updatePlayer();
+}
+
+function selectPlayback(path, position, countIn = null) {
+  player.generation++;
+  stopSources();
+  player.path = path;
+  player.position = position;
+  player.countIn = countIn;
+  player.isPlaying = false;
+  player.isLoading = false;
 }
 
 function stopSources() {
@@ -2444,1038 +2920,177 @@ function stopSources() {
   player.sources = [];
 }
 
-function startSource(audio, when, offsetSeconds, onEnded, output = audioContext().destination) {
-  const context = audioContext();
-  const source = context.createBufferSource();
-  source.buffer = audio.buffer;
-  source.connect(output);
-  source.onended = onEnded;
-  const from = Math.min(audio.start + offsetSeconds, audio.end);
-  source.start(when, from, Math.max(0, audio.end - from));
-  player.sources.push(source);
-}
-
-function currentPosition() {
-  if (!player.playing) return player.position;
-  return player.position + Math.max(0, audioContext().currentTime - player.startedAt) * 1000;
-}
-
-function countInRunning() {
-  return player.countIn != null && (!player.playing || audioContext().currentTime < player.countInEndsAt);
-}
-
-function selectPlayback(path, position, countIn = null) {
-  player.request++;
-  stopSources();
-  player.path = path;
-  player.position = position;
-  player.countIn = countIn;
-  player.playing = false;
-  player.loading = false;
-}
-
-function playbackEnded() {
-  selectPlayback(player.path, 0);
-  updatePlayer();
-}
-
-async function startPlayback() {
-  const request = ++player.request;
-  const context = audioContext();
-  stopSources();
-  player.playing = false;
-  player.loading = true;
-  updatePlayer();
-  let buffers;
-  try {
-    buffers = await Promise.all([
-      decodeAudio(player.path),
-      player.countIn ? decodeAudio(player.countIn.path) : null,
-      context.resume(),
-    ]);
-  } catch {
-    if (request === player.request) {
-      player.loading = false;
-      updatePlayer();
-    }
-    return;
-  }
-  if (request !== player.request) return;
-  const [main, countIn] = buffers;
-  const start = context.currentTime + startDelaySeconds;
-  let mainStart = start;
-  let mainOutput = context.destination;
-  if (countIn) {
-    const remaining = Math.max(0, countIn.end - countIn.start - player.countIn.offset);
-    const lead = state.playUnderCountIn ? Math.min(remaining, player.countIn.letter / 1000) : 0;
-    startSource(countIn, start, player.countIn.offset, null);
-    mainStart = start + remaining - lead;
-    player.position = player.countIn.letter - lead * 1000;
-    player.countInEndsAt = start + remaining;
-    if (lead > 0) {
-      const volume = context.createGain();
-      volume.gain.setValueAtTime(underCountInVolume, mainStart);
-      volume.gain.setValueAtTime(underCountInVolume, player.countInEndsAt);
-      volume.gain.linearRampToValueAtTime(1, player.countInEndsAt + volumeRampSeconds);
-      volume.connect(context.destination);
-      player.sources.push(volume);
-      mainOutput = volume;
-    }
-  }
-  startSource(main, mainStart, player.position / 1000, playbackEnded, mainOutput);
-  player.countInStartedAt = start;
-  player.startedAt = mainStart;
-  player.loading = false;
-  player.playing = true;
-  animatePlayer();
-}
-
-function pausePlayback() {
-  if (player.playing && countInRunning()) {
-    player.position = Math.min(currentPosition(), player.countIn.letter);
-    player.countIn.offset += Math.max(0, audioContext().currentTime - player.countInStartedAt);
-  } else if (player.playing) {
-    player.position = currentPosition();
-    player.countIn = null;
-  }
-  player.request++;
-  stopSources();
-  player.playing = false;
-  player.loading = false;
-  updatePlayer();
-}
-
-function animatePlayer() {
-  if (player.frame != null) return;
-  const step = () => {
-    player.frame = null;
-    if (!player.playing) return;
-    updatePlayer();
-    player.frame = requestAnimationFrame(step);
-  };
-  step();
-}
-
-function togglePlayer(path) {
-  if (player.path === path && (player.playing || player.loading)) {
-    pausePlayback();
-    return;
-  }
-  if (player.path !== path) selectPlayback(path, 0);
-  startPlayback();
-}
-
-function seekPlayer(path, position) {
-  const continuePlaying = player.playing || player.loading;
-  selectPlayback(path, position);
-  if (continuePlaying) startPlayback();
-  else updatePlayer();
-}
-
-function playLetter(path, letter) {
-  const countIn = state.result?.count_ins.find((candidate) => candidate.name === letter.count_in);
-  if (!countIn) {
-    selectPlayback(path, letter.position_ms);
-  } else if (letter.position_ms <= countIn.duration_ms) {
-    selectPlayback(path, 0);
-  } else {
-    selectPlayback(path, letter.position_ms, { name: countIn.name, path: countIn.path, letter: letter.position_ms, offset: 0 });
-  }
-  startPlayback();
-}
-
-function stopPlayer() {
-  selectPlayback(null, 0);
-  updatePlayer();
-}
-
 function updatePlayer() {
-  const position = currentPosition();
+  const position = getCurrentPosition();
   for (const element of root.querySelectorAll("[data-player]")) {
-    const active = element.dataset.player === player.path;
-    const playing = active && (player.playing || player.loading);
+    const isActive = element.dataset.player === player.path;
+    const isElementPlaying = isActive && (player.isPlaying || player.isLoading);
     if (element.classList.contains("play-button")) {
-      element.textContent = playing ? "❚❚" : "▶";
-      element.setAttribute("aria-label", playing ? "Pause" : "Abspielen");
+      element.textContent = isElementPlaying ? "❚❚" : "▶";
+      element.setAttribute("aria-label", isElementPlaying ? "Pause" : "Abspielen");
     } else if (element.classList.contains("player-time")) {
-      element.textContent = `${formatDuration(active ? position : 0)} / ${formatDuration(Number(element.dataset.duration))}`;
+      element.textContent = `${formatDuration(isActive ? position : 0)} / ${formatDuration(Number(element.dataset.duration))}`;
     } else if (element.classList.contains("timeline")) {
       const duration = Number(element.dataset.duration);
-      const playhead = element.querySelector(".timeline-playhead");
-      const progress = element.querySelector(".timeline-progress");
-      const fraction = `${Math.min(position / duration, 1) * 100}%`;
-      playhead.hidden = !active;
-      progress.hidden = !active;
-      if (active) {
-        playhead.style.left = fraction;
-        progress.style.width = fraction;
+      const playheadElement = element.querySelector(".timeline-playhead");
+      const progressElement = element.querySelector(".timeline-progress");
+      const progressPercent = `${Math.min(position / duration, 1) * 100}%`;
+      playheadElement.hidden = !isActive;
+      progressElement.hidden = !isActive;
+      if (isActive) {
+        playheadElement.style.left = progressPercent;
+        progressElement.style.width = progressPercent;
       }
-      const marks = [...element.querySelectorAll(".timeline-mark")];
-      let current = -1;
-      marks.forEach((mark, index) => {
-        if (active && Number(mark.dataset.position) <= position) current = index;
+      const rehearsalMarkButtons = [...element.querySelectorAll(".timeline-mark")];
+      let currentIndex = -1;
+      rehearsalMarkButtons.forEach((rehearsalMarkButton, index) => {
+        if (isActive && Number(rehearsalMarkButton.dataset.position) <= position) currentIndex = index;
       });
-      marks.forEach((mark, index) => mark.classList.toggle("playing", index === current));
+      rehearsalMarkButtons.forEach((rehearsalMarkButton, index) => rehearsalMarkButton.classList.toggle("playing", index === currentIndex));
     }
   }
 }
 
-function playerControls(path, duration) {
-  return h(
-    "div",
-    { class: "player-controls" },
-    h("button", { class: "play-button", type: "button", "data-player": path, "aria-label": "Abspielen", onclick: () => togglePlayer(path) }, "▶"),
-    h("span", { class: "player-time", "data-player": path, "data-duration": String(duration) }, `0:00 / ${formatDuration(duration)}`),
-  );
-}
-
-const jumpMarks = new Set(["D.S.", "D.C."]);
-
-const markSymbols = {
-  Coda: "coda",
-  "D.S.": "segno",
-  "D.C.": "da-capo",
-};
-
-function markLabel(name) {
-  const symbol = ownValue(markSymbols, name);
-  return h(
-    "span",
-    { class: `mark${symbol ? " jump" : ""}`, title: symbol ? name : null },
-    symbol ? [h("span", { class: `mark-symbol ${symbol}`, "aria-hidden": "true" }), h("span", { class: "visually-hidden" }, name)] : name,
-  );
-}
-
-function timelineTicks(duration) {
-  const seconds = duration / 1000;
-  const step = [10, 15, 30, 60, 120, 300].find((candidate) => seconds / candidate <= 8) ?? 600;
-  const ticks = [];
-  for (let time = 0; time * 1000 < duration * 0.93; time += step) ticks.push(time * 1000);
-  ticks.push(duration);
-  return ticks;
-}
-
-function timeline(playback) {
-  const duration = Math.max(playback.duration_ms, 1);
-  const percent = (milliseconds) => `${((Math.min(milliseconds, duration) / duration) * 100).toFixed(3)}%`;
-  const letters = playback.letters;
-  let inJump = false;
-  const segments = letters.map((letter, index) => {
-    if (jumpMarks.has(letter.name)) inJump = true;
-    const end = letters[index + 1]?.position_ms ?? duration;
-    return h("div", {
-      class: `timeline-segment${index % 2 === 1 ? " alternate" : ""}${inJump ? " jump" : ""}`,
-      style: `left: ${percent(letter.position_ms)}; width: calc(${percent(end)} - ${percent(letter.position_ms)})`,
-      title: `${letter.name} · ${formatPosition(letter.position_ms)} bis ${formatPosition(end)} · Einzähler ${letter.count_in}`,
-    });
-  });
-  const ticks = timelineTicks(duration);
-  return h(
-    "div",
-    {
-      class: "timeline",
-      style: `--lanes: ${letters.length > 0 ? 1 : 0}`,
-      "data-player": playback.path,
-      "data-duration": String(duration),
-      "aria-label": letters.length > 0 ? `Buchstaben: ${letters.map((letter) => letter.name).join(", ")}` : "Keine Buchstaben",
-    },
-    h(
-      "div",
-      { class: "timeline-marks" },
-      letters.map((letter) =>
-        h(
-          "button",
-          {
-            type: "button",
-            class: `timeline-mark${ownValue(markSymbols, letter.name) ? " jump" : ""}`,
-            style: `left: ${percent(letter.position_ms)}`,
-            "data-fraction": String(Math.min(letter.position_ms / duration, 1)),
-            "data-position": String(letter.position_ms),
-            title: `${letter.name} · ${formatPosition(letter.position_ms)} · Einzähler ${letter.count_in}`,
-            "aria-label": `Ab ${letter.name} abspielen (${formatPosition(letter.position_ms)})`,
-            onclick: () => playLetter(playback.path, letter),
-          },
-          markLabel(letter.name),
-        ),
-      ),
-    ),
-    h(
-      "div",
-      {
-        class: "timeline-track",
-        onclick: (event) => {
-          const bounds = event.currentTarget.getBoundingClientRect();
-          seekPlayer(playback.path, Math.max(0, Math.min(1, (event.clientX - bounds.left) / bounds.width)) * duration);
-        },
-      },
-      segments,
-      h("div", { class: "timeline-progress", hidden: true }),
-      h("div", { class: "timeline-playhead", hidden: true }),
-    ),
-    h(
-      "div",
-      { class: "timeline-axis", "aria-hidden": "true" },
-      ticks.map((time, index) =>
-        h(
-          "span",
-          {
-            class: `timeline-tick${index === 0 ? " start" : index === ticks.length - 1 ? " end" : ""}`,
-            style: `left: ${percent(time)}`,
-          },
-          formatDuration(time),
-        ),
-      ),
-    ),
-  );
-}
-
-function layoutTimelines() {
-  for (const element of root.querySelectorAll(".timeline")) {
-    const width = element.clientWidth;
+function layOutTimelines() {
+  for (const timelineElement of root.querySelectorAll(".timeline")) {
+    const timelineWidth = timelineElement.clientWidth;
     const laneEnds = [];
-    for (const mark of element.querySelectorAll(".timeline-mark")) {
-      const markWidth = mark.offsetWidth;
-      const center = Number(mark.dataset.fraction) * width;
-      const left = Math.min(Math.max(center - markWidth / 2, 0), Math.max(width - markWidth, 0));
-      let lane = laneEnds.findIndex((laneEnd) => laneEnd + 4 <= left);
-      if (lane < 0) {
-        lane = laneEnds.length;
+    for (const rehearsalMarkButton of timelineElement.querySelectorAll(".timeline-mark")) {
+      const buttonWidth = rehearsalMarkButton.offsetWidth;
+      const center = Number(rehearsalMarkButton.dataset.fraction) * timelineWidth;
+      const left = Math.min(Math.max(center - buttonWidth / 2, 0), Math.max(timelineWidth - buttonWidth, 0));
+      let laneIndex = laneEnds.findIndex((laneEnd) => laneEnd + 4 <= left);
+      if (laneIndex < 0) {
+        laneIndex = laneEnds.length;
         laneEnds.push(0);
       }
-      laneEnds[lane] = left + markWidth;
-      mark.style.left = `${left}px`;
-      mark.style.setProperty("--shift", "0px");
-      mark.style.setProperty("--stem", `${center - left}px`);
-      mark.style.setProperty("--lane", String(lane));
+      laneEnds[laneIndex] = left + buttonWidth;
+      rehearsalMarkButton.style.left = `${left}px`;
+      rehearsalMarkButton.style.setProperty("--shift", "0px");
+      rehearsalMarkButton.style.setProperty("--stem", `${center - left}px`);
+      rehearsalMarkButton.style.setProperty("--lane", String(laneIndex));
     }
-    if (laneEnds.length > 0) element.style.setProperty("--lanes", String(laneEnds.length));
+    if (laneEnds.length > 0) timelineElement.style.setProperty("--lanes", String(laneEnds.length));
   }
 }
 
-function instrumentPicker(playback, index) {
-  const settings = state.settings.get(playback.path);
-  const instruments = [...state.reference.instruments].sort((left, right) =>
-    instrumentLabel(left).localeCompare(instrumentLabel(right), "de"),
-  );
-  const selectedNames = instruments.filter((instrument) => settings.ids.has(instrument.id)).map(instrumentLabel);
-  const invalid = settings.mode !== "all" && settings.ids.size === 0;
-  const open = invalid || state.openPickers.has(playback.path);
-  const summary =
-    settings.mode === "all"
-      ? "alle"
-      : settings.mode === "only"
-        ? selectedNames.join(", ") || "–"
-        : `alle außer ${selectedNames.join(", ") || "–"}`;
-  const toggleOpen = () => {
-    if (state.openPickers.has(playback.path)) state.openPickers.delete(playback.path);
-    else state.openPickers.add(playback.path);
-    render();
-  };
-  const modes = [
-    ["all", "Alle"],
-    ["only", "Nur für …"],
-    ["except", "Alle außer …"],
-  ];
-  return h(
-    "div",
-    { class: `picker${open ? " open" : ""}` },
-    h(
-      "div",
-      { class: "picker-summary" },
-      h("span", { class: "muted" }, "Sichtbar für: "),
-      h("strong", {}, summary),
-      settings.source === "type" ? h("span", { class: "tag" }, "automatisch") : null,
-      invalid ? null : h("button", { class: "link", type: "button", onclick: toggleOpen }, open ? "Fertig" : "Ändern"),
-    ),
-    open
-      ? [
-          h(
-            "div",
-            { class: "segmented", role: "radiogroup", "aria-label": "Sichtbar für" },
-            modes.map(([mode, label]) =>
-              h(
-                "label",
-                { class: settings.mode === mode ? "selected" : "" },
-                h("input", {
-                  type: "radio",
-                  name: `mode-${index}`,
-                  value: mode,
-                  checked: settings.mode === mode,
-                  onchange: () => {
-                    settings.mode = mode;
-                    settings.source = "user";
-                    render();
-                  },
-                }),
-                label,
-              ),
-            ),
-          ),
-          settings.mode === "all"
-            ? null
-            : [
-                invalid ? h("p", { class: "form-error" }, "Instrument wählen") : null,
-                h("input", {
-                  type: "search",
-                  class: "instrument-search",
-                  placeholder: "Suchen …",
-                  "aria-label": "Instrument suchen",
-                  oninput: (event) => {
-                    const query = event.target.value.trim().toLowerCase();
-                    for (const chip of event.target.parentElement.querySelectorAll(".instrument-chips .chip")) {
-                      chip.hidden = query !== "" && !chip.textContent.toLowerCase().includes(query);
-                    }
-                  },
-                }),
-                h(
-                  "div",
-                  { class: "chips instrument-chips" },
-                  instruments.map((instrument) =>
-                    h(
-                      "button",
-                      {
-                        class: "chip",
-                        type: "button",
-                        "aria-pressed": String(settings.ids.has(instrument.id)),
-                        onclick: () => {
-                          if (settings.ids.has(instrument.id)) settings.ids.delete(instrument.id);
-                          else settings.ids.add(instrument.id);
-                          settings.source = "user";
-                          render();
-                        },
-                      },
-                      instrumentLabel(instrument),
-                    ),
-                  ),
-                ),
-              ],
-        ]
-      : null,
-  );
-}
-
-function renderPlaybacksStep() {
-  const result = state.result;
-  const playbackByPath = new Map(result.playbacks.map((entry) => [entry.path, entry]));
-  const audioFiles = activeFiles().filter(
-    (entry) =>
-      entry.path.startsWith("Playbacks/") &&
-      entry.path.split("/").length === 2 &&
-      !isIgnoredName(basename(entry.path)),
-  );
-  const allRows = sortByName(audioFiles.map((entry) => ({ path: entry.path, status: fileStatus(entry.path) })));
-  const rows = filterRows(allRows);
-  const countInFiles = activeFiles().filter((entry) => {
-    const parts = entry.path.split("/");
-    return parts[0] === "Playbacks" && parts[1] === "Einzaehler" && parts.length === 3 && !isIgnoredName(parts[2]);
-  });
-  const allCountInRows = sortByName(countInFiles.map((entry) => ({ path: entry.path, status: fileStatus(entry.path) })));
-  const countInRows = filterRows(allCountInRows);
-  const filter = filterBar([...allRows, ...allCountInRows]);
-  const filtering = (state.listFilter.get(state.step) ?? "all") !== "all";
-  const countInsByPath = new Map(result.count_ins.map((countIn) => [countIn.path, countIn]));
-  const usage = new Map();
-  for (const playback of result.playbacks) {
-    for (const letter of playback.letters) {
-      if (!usage.has(letter.count_in)) usage.set(letter.count_in, new Set());
-      usage.get(letter.count_in).add(playback.path);
-    }
-  }
-  const updating = state.update != null;
-  const keptPlaybacks = keptExisting("playbacks").map((entry) => entry.type);
-  const keptCountIns = keptExisting("countIns").map((entry) => entry.name);
-  return [
-    pageTitle(
-      "Playbacks",
-      updating ? changeSubtitle(result.playbacks, playbackChange, audioFiles.length) : `${result.playbacks.length} von ${audioFiles.length} werden hochgeladen`,
-    ),
-    messagesBlock("playbacks", stackMessagesFor("playbacks")),
-    filter ? h("div", { class: "toolbar" }, filter) : null,
-    filterEmpty([...rows, ...countInRows]),
-    audioFiles.length === 0
-      ? h("section", { class: "card" }, h("p", { class: "muted" }, "Keine Playbacks"))
-      : filtering && rows.length === 0
-        ? null
-        : h(
-          "section",
-          { class: "card" },
-          h(
-            "div",
-            { class: "section-head" },
-            h("h2", {}, "Playbacks", h("span", { class: "count" }, String(audioFiles.length))),
-            h(
-              "label",
-              { class: "check small" },
-              h("input", {
-                type: "checkbox",
-                class: "switch",
-                role: "switch",
-                checked: state.playUnderCountIn,
-                onchange: (event) => {
-                  state.playUnderCountIn = event.target.checked;
-                },
-              }),
-              "Playback unter dem Einzähler mitspielen",
-            ),
-          ),
-          bulkBar(audioFiles.map((entry) => entry.path)),
-          h(
-            "div",
-            { class: "playback-list" },
-            rows.map((row, index) => {
-              const playback = playbackByPath.get(row.path);
-              return h(
-                "article",
-                { class: `playback ${row.status}` },
-                h(
-                  "div",
-                  { class: "playback-head" },
-                  h(
-                    "div",
-                    { class: "playback-title" },
-                    statusIcon(row.status),
-                    h("div", {}, h("h3", {}, playback ? playback.type : basename(effectivePath(row.path))), h("div", { class: "playback-file" }, fileName(row.path))),
-                  ),
-                  playback
-                    ? h(
-                        "span",
-                        { class: "playback-meta" },
-                        changeTag(updating ? playbackChange(playback) : null),
-                        `${formatDuration(playback.duration_ms)} · ${plural(playback.letters.length, "Buchstabe", "Buchstaben")}`,
-                      )
-                    : h("span", { class: "tag" }, "Wird nicht hochgeladen"),
-                ),
-                inlineMessages(row.path),
-                playback
-                  ? [
-                      h("div", { class: "player" }, playerControls(playback.path, playback.duration_ms), timeline(playback)),
-                      playback.letters.length > 0
-                        ? h(
-                            "details",
-                            { class: "letters" },
-                            h("summary", {}, "Buchstaben anzeigen"),
-                            h(
-                              "table",
-                              {},
-                              h("thead", {}, h("tr", {}, h("th", {}, "Buchstabe"), h("th", {}, "Zeit"), h("th", {}, "Einzähler"))),
-                              h(
-                                "tbody",
-                                {},
-                                playback.letters.map((letter) =>
-                                  h("tr", {}, h("td", {}, markLabel(letter.name)), h("td", { class: "path" }, formatPosition(letter.position_ms)), h("td", {}, letter.count_in)),
-                                ),
-                              ),
-                            ),
-                          )
-                        : null,
-                      h("div", { class: "playback-footer" }, instrumentPicker(playback, index)),
-                    ]
-                  : null,
-              );
-            }),
-          ),
-        ),
-    countInFiles.length > 0 && !(filtering && countInRows.length === 0)
-      ? h(
-          "section",
-          { class: "card" },
-          h("div", { class: "section-head" }, h("h2", {}, "Einzähler", h("span", { class: "count" }, String(countInFiles.length)))),
-          bulkBar(countInFiles.map((entry) => entry.path)),
-          h(
-            "div",
-            { class: "table-wrap" },
-            h(
-              "table",
-              { class: "file-table" },
-              h(
-                "thead",
-                {},
-                h(
-                  "tr",
-                  {},
-                  h("th", {}, ""),
-                  h("th", {}, ""),
-                  h("th", {}, "Name"),
-                  updating ? h("th", {}, "Änderung") : null,
-                  h("th", {}, "Länge"),
-                  h("th", {}, "Genutzt von"),
-                  h("th", {}, "Datei"),
-                ),
-              ),
-              countInRows.map((row) => {
-                const countIn = countInsByPath.get(row.path);
-                return rowGroup(
-                  row.path,
-                  row.status,
-                  h(
-                    "tr",
-                    { class: countIn ? "" : "unmatched" },
-                    h("td", {}, statusIcon(row.status)),
-                    h(
-                      "td",
-                      {},
-                      countIn
-                        ? h("button", { class: "play-button small", type: "button", "data-player": countIn.path, "aria-label": "Abspielen", onclick: () => togglePlayer(countIn.path) }, "▶")
-                        : null,
-                    ),
-                    h("td", {}, countIn ? h("strong", {}, countIn.name) : "–"),
-                    updating ? h("td", {}, countIn ? changeTag(countInChange(countIn)) : "–") : null,
-                    h("td", {}, countIn ? `${(countIn.duration_ms / 1000).toFixed(1).replace(".", ",")} s` : "–"),
-                    h("td", {}, countIn ? plural(usage.get(countIn.name)?.size ?? 0, "Playback", "Playbacks") : "–"),
-                    h("td", {}, fileName(row.path)),
-                  ),
-                  updating ? 7 : 6,
-                );
-              }),
-            ),
-          ),
-        )
-      : null,
-    keptCard("Playbacks nicht im Ordner, bleiben unverändert", keptPlaybacks),
-    keptCard("Einzähler nicht im Ordner, bleiben unverändert", keptCountIns),
-    pageNavigation({ next: nextButton() }),
-  ];
-}
-
-const weekdayNames = ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"];
-
-function shiftDay(day, offset) {
-  const [year, month, date] = day.split("-").map(Number);
-  return dayString(year, month, date + offset);
-}
-
-function releaseCalendar(earliest, disabled) {
-  const release = state.release;
-  const [year, month] = release.month.split("-").map(Number);
-  const firstWeekday = (new Date(Date.UTC(year, month - 1, 1)).getUTCDay() + 6) % 7;
-  const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate();
-  const nowParts = berlinParts(new Date());
-  const today = dayString(nowParts.year, nowParts.month, nowParts.day);
-  const monthTitle = new Intl.DateTimeFormat("de-DE", { month: "long", year: "numeric", timeZone: "UTC" }).format(new Date(Date.UTC(year, month - 1, 1)));
-  const showMonth = (day) => {
-    release.month = day.slice(0, 7);
-    render();
-  };
-  const select = (day) => {
-    release.date = day;
-    release.month = day.slice(0, 7);
-    render();
-    root.querySelector(`.calendar-day[data-day="${day}"]`)?.focus();
-  };
-  const onKey = (event) => {
-    const offsets = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -7, ArrowDown: 7 };
-    const offset = offsets[event.key];
-    const current = event.target.dataset?.day;
-    if (!offset || !current) return;
-    event.preventDefault();
-    const target = shiftDay(current, offset);
-    if (target < earliest) return;
-    if (target.slice(0, 7) !== release.month) {
-      release.month = target.slice(0, 7);
-      render();
-    }
-    root.querySelector(`.calendar-day[data-day="${target}"]`)?.focus();
-  };
-  const firstOpenDay = earliest.startsWith(release.month) ? earliest : dayString(year, month, 1);
-  const focusDay = release.date.startsWith(release.month) ? release.date : firstOpenDay;
-  const cells = [];
-  for (let index = 0; index < firstWeekday; index++) cells.push(h("span", { class: "calendar-blank" }));
-  for (let date = 1; date <= daysInMonth; date++) {
-    const day = dayString(year, month, date);
-    const selected = day === release.date;
-    cells.push(
-      h(
-        "button",
-        {
-          type: "button",
-          class: `calendar-day${selected ? " selected" : ""}${day === today ? " today" : ""}`,
-          "data-day": day,
-          "aria-pressed": String(selected),
-          "aria-label": formatReleaseDay(day),
-          tabindex: day === focusDay ? "0" : "-1",
-          disabled: disabled || day < earliest,
-          onclick: () => select(day),
-        },
-        String(date),
-      ),
-    );
-  }
-  const previousMonth = dayString(year, month - 1, 1);
-  const nextMonth = dayString(year, month + 1, 1);
-  return h(
-    "div",
-    { class: "calendar" },
-    h(
-      "div",
-      { class: "calendar-head" },
-      h("span", { class: "calendar-title" }, monthTitle),
-      h(
-        "span",
-        { class: "calendar-nav" },
-        h("button", { type: "button", class: "calendar-arrow", "aria-label": "Vorheriger Monat", disabled: disabled || previousMonth.slice(0, 7) < earliest.slice(0, 7), onclick: () => showMonth(previousMonth) }, "‹"),
-        h("button", { type: "button", class: "calendar-arrow", "aria-label": "Nächster Monat", disabled, onclick: () => showMonth(nextMonth) }, "›"),
-      ),
-    ),
-    h(
-      "div",
-      { class: "calendar-grid", role: "group", "aria-label": monthTitle, onkeydown: onKey },
-      weekdayNames.map((name) => h("span", { class: "calendar-weekday", "aria-hidden": "true" }, name)),
-      cells,
-    ),
-  );
-}
-
-function releaseSection(disabled) {
-  const earliest = earliestReleaseDay();
-  const release = state.release;
-  const choose = (mode) => {
-    release.mode = mode;
-    if (mode === "date" && release.date === "") release.date = earliest;
-    if (mode === "date") release.month = release.date.slice(0, 7);
-    render();
-  };
-  return h(
-    "section",
-    { class: `card release${release.mode === "date" ? " with-calendar" : ""}` },
-    h(
-      "div",
-      { class: "release-options" },
-      h("h2", {}, state.update ? "Freigabe der Änderungen" : "Freigabe"),
-      h(
-        "div",
-        { class: "option-list", role: "group", "aria-label": "Freigabe" },
-        [
-          ["earliest", "Frühestmöglich", formatReleaseDay(earliest)],
-          ["date", "An einem bestimmten Tag", release.mode === "date" && releaseDateValid() ? formatReleaseDay(release.date) : "im Kalender wählen"],
-        ].map(([mode, label, detail]) =>
-          h(
-            "button",
-            { type: "button", class: "option", disabled, "aria-pressed": String(release.mode === mode), onclick: () => choose(mode) },
-            h("span", { class: "option-dot", "aria-hidden": "true" }),
-            h("span", { class: "option-text" }, h("span", { class: "option-label" }, label), h("span", { class: "option-detail" }, detail)),
-          ),
-        ),
-      ),
-      release.mode === "date" && !releaseDateValid() ? h("p", { class: "form-error" }, `Frühestens ${formatReleaseDay(earliest)}`) : null,
-    ),
-    release.mode === "date" ? releaseCalendar(earliest, disabled) : null,
-  );
-}
-
-function blockerRow(message) {
-  return h(
-    "li",
-    { class: `message ${message.severity}` },
-    h("span", { class: "message-icon", "aria-hidden": "true" }, message.severity === "warning" ? "!" : "×"),
-    h(
-      "div",
-      { class: "message-body" },
-      h(
-        "p",
-        { class: "message-text" },
-        message.path ? h("span", { class: "blocker-file" }, basename(message.path), message.line ? ` · Z. ${message.line}` : "") : null,
-        message.text,
-      ),
-    ),
-  );
-}
-
-function blockerNote(text) {
-  return h(
-    "li",
-    { class: "message note" },
-    h("span", { class: "message-icon", "aria-hidden": "true" }, "·"),
-    h("div", { class: "message-body" }, h("p", { class: "message-text" }, text)),
-  );
-}
-
-function blockerList(messages, renderRow) {
-  const ordered = orderedMessages(messages);
-  const counts = new Map();
-  for (const message of ordered) {
-    const key = `${message.severity}|${message.code}`;
-    counts.set(key, (counts.get(key) ?? 0) + 1);
-  }
-  const shown = new Set();
-  const items = [];
-  for (const message of ordered) {
-    const key = `${message.severity}|${message.code}`;
-    if (counts.get(key) < groupMinimum) {
-      items.push(renderRow(message));
-      continue;
-    }
-    if (shown.has(key)) continue;
-    shown.add(key);
-    const group = ordered.filter((candidate) => `${candidate.severity}|${candidate.code}` === key);
-    items.push(
-      h(
-        "li",
-        { class: `message ${message.severity} blocker-group` },
-        h("span", { class: "message-icon", "aria-hidden": "true" }, message.severity === "warning" ? "!" : "×"),
-        h(
-          "details",
-          { class: "message-body" },
-          h("summary", {}, ownValue(groupTitles, message.code) ?? message.text, h("span", { class: "count" }, String(group.length))),
-          h("ul", { class: "messages inline-messages" }, group.map(renderRow)),
-        ),
-      ),
-    );
-  }
-  return items;
-}
-
-const blockerPreview = 5;
-
-function cappedItems(items) {
-  if (items.length <= blockerPreview + 1) return items;
-  return [
-    ...items.slice(0, blockerPreview),
-    h(
-      "li",
-      { class: "blocker-more" },
-      h("details", {}, h("summary", {}, `${items.length - blockerPreview} weitere anzeigen`), h("ul", { class: "messages inline-messages" }, items.slice(blockerPreview))),
-    ),
-  ];
-}
-
-function uploadCard() {
-  const result = state.result;
-  const upload = state.upload;
-  const running = upload?.status === "running";
-  const reasons = blockingReasons();
-  const isOpen = (message) => message.severity === "error" || !state.confirmed.has(warningKey(message));
-  const invalidPlaybacks = result.playbacks.filter((playback) => !playbackSettingsValid(playback)).length;
-  const sections = [
-    {
-      title: "Allgemein",
-      messages: messagesFor("overview").filter(isOpen),
-      notes: state.update
-        ? updateHasChanges()
-          ? []
-          : ["Keine Änderungen gegenüber dem Stand in der App"]
-        : result.playbacks.length === 0 && result.sheet_music.length === 0
-          ? ["Nichts zum Hochladen"]
-          : [],
-      renderRow: (message) => messageRow(message, { showPath: true }),
-    },
-    {
-      title: "Noten",
-      step: 2,
-      messages: messagesFor("sheetMusic").filter(isOpen),
-      notes: publisherProblems().map((problem) => `Verlagsnoten: ${problem}`),
-      renderRow: blockerRow,
-    },
-    {
-      title: "Playbacks",
-      step: 3,
-      messages: messagesFor("playbacks").filter(isOpen),
-      notes: invalidPlaybacks > 0 ? [`Instrument wählen bei ${plural(invalidPlaybacks, "Playback", "Playbacks")}`] : [],
-      renderRow: blockerRow,
-    },
-    { title: "Freigabe", messages: [], notes: releaseDateValid() ? [] : ["Tag wählen (oben)"], renderRow: blockerRow },
-  ].filter((section) => section.messages.length > 0 || section.notes.length > 0);
-
-  const all = sections.flatMap((section) => section.messages);
-  const errors = all.filter((message) => message.severity === "error").length;
-  const warnings = all.length - errors;
-  const summary = [errors > 0 ? plural(errors, "Fehler", "Fehler") : null, warnings > 0 ? `${plural(warnings, "Warnung", "Warnungen")} offen` : null]
-    .filter(Boolean)
-    .join(" · ");
-  const ready = sections.length === 0;
-  return h(
-    "section",
-    { class: "card upload" },
-    h(
-      "div",
-      { class: "section-head" },
-      h("h2", {}, "Hochladen"),
-      ready
-        ? h("span", { class: "blockers-summary ready" }, "Bereit zum Hochladen")
-        : summary
-          ? h("span", { class: `blockers-summary${errors > 0 ? " error" : ""}` }, summary)
-          : null,
-    ),
-    sections.map((section) =>
-      h(
-        "div",
-        { class: "blocker-section" },
-        h(
-          "div",
-          { class: "blocker-head" },
-          h("h3", {}, section.title),
-          section.step ? h("button", { class: "link", type: "button", onclick: () => goTo(section.step) }, "→ zur Seite") : null,
-        ),
-        h(
-          "ul",
-          { class: "messages blocker-list" },
-          section.step ? cappedItems(blockerList(section.messages, section.renderRow)) : blockerList(section.messages, section.renderRow),
-          section.notes.map(blockerNote),
-        ),
-      ),
-    ),
-    h(
-      "div",
-      { class: "upload-footer" },
-      upload?.status === "failed" ? h("p", { class: "form-error", role: "alert" }, upload.text) : null,
-      running
-        ? h(
-            "div",
-            { class: "progress", role: "progressbar", "aria-label": "Upload", "aria-valuemin": "0", "aria-valuemax": "100", "aria-valuenow": String(Math.round(upload.progress * 100)) },
-            h("div", { class: "progress-bar", style: `width: ${Math.round(upload.progress * 100)}%` }),
-            h("span", { class: "progress-label" }, `${Math.round(upload.progress * 100)} %`),
-          )
-        : null,
-      h(
-        "div",
-        { class: "upload-action" },
-        h(
-          "button",
-          { class: "button primary large", type: "button", disabled: reasons.length > 0 || running, onclick: startUpload },
-          running ? "Lädt hoch …" : demo ? "Manifest anzeigen" : state.update ? "Änderungen hochladen" : "Hochladen",
-        ),
-        reasons.length > 0 ? h("span", { class: "muted small" }, "Erst die Punkte oben erledigen") : null,
-      ),
-    ),
-  );
-}
-
-function doneText(upload, songName) {
-  if (!upload.updating) return `„${songName}“ erscheint am ${formatReleaseDay(upload.releaseDay)} in der App.`;
-  if (!upload.rowsChanged) return `Verlag und Link von „${songName}“ sind geändert und gelten sofort.`;
-  if (!upload.releaseAt) return `Die Änderungen an „${songName}“ sind gespeichert.`;
-  if (songWaitingForRelease()) return `Die Änderungen gelten sofort. „${songName}“ erscheint am ${formatReleaseMoment(upload.releaseAt)} in der App.`;
-  return `Die Änderungen an „${songName}“ erscheinen am ${formatReleaseMoment(upload.releaseAt)} in der App. Bis dahin bleibt der alte Stand sichtbar.`;
-}
-
-function waitingSongRelease() {
-  return h(
-    "section",
-    { class: "card" },
-    h("h2", {}, "Freigabe"),
-    h(
-      "p",
-      { class: "muted" },
-      `„${state.songName}“ wartet noch auf seine Freigabe am ${formatReleaseMoment(parseTimestamp(state.update.existing.release_at))}. Die Änderungen gelten deshalb sofort. Ändern sich Noten, Playbacks oder Einzähler, rückt die Freigabe auf frühestens 24 Stunden danach, ein späterer Termin bleibt.`,
-    ),
-  );
-}
-
+// Schritt Überblick
 function renderOverviewStep() {
-  const result = state.result;
+  const checkResult = state.checkResult;
   const category = state.reference.categories.find((entry) => entry.id === state.categoryId);
   const upload = state.upload;
-  const running = upload?.status === "running";
-  const sizes = new Map(state.files.map((entry) => [entry.path, entry.size]));
-  const totalBytes = manifestPaths(state.update ? buildManifest() : result).reduce((sum, path) => sum + (sizes.get(path) ?? 0), 0);
-  const renamed = Object.keys(state.renames).length;
-  const publisherUrlCheck = publisherUrl();
-  const publisher = { name: publisherName().value, url: publisherUrlCheck.value, host: publisherUrlCheck.host };
+  const isRunning = upload?.status === "running";
+  const sizeByPath = new Map(state.files.map((entry) => [entry.path, entry.size]));
+  const totalBytes = listManifestPaths(state.update ? buildManifest() : checkResult).reduce((sum, path) => sum + (sizeByPath.get(path) ?? 0), 0);
+  const renamedCount = Object.keys(state.renames).length;
+  const publisherUrlResult = checkPublisherUrl();
+  const publisherFacts = { name: checkPublisherName().name, url: publisherUrlResult.url, host: publisherUrlResult.host };
 
   if (upload?.status === "done") {
     return [
-      h(
+      createElement(
         "section",
         { class: "card outcome success" },
-        h("span", { class: "outcome-icon", "aria-hidden": "true" }, "✓"),
-        h("h1", {}, upload.updating ? "Gespeichert" : "Hochgeladen"),
-        h("p", {}, doneText(upload, result.song_name)),
-        h("button", { class: "button primary", type: "button", onclick: resetSong }, "Nächsten Song wählen"),
+        createElement("span", { class: "outcome-icon", "aria-hidden": "true" }, "✓"),
+        createElement("h1", {}, upload.isUpdate ? "Gespeichert" : "Hochgeladen"),
+        createElement("p", {}, describeUploadOutcome(upload, checkResult.song_name)),
+        createElement("button", { class: "button primary", type: "button", onclick: resetSong }, "Nächsten Song wählen"),
       ),
     ];
   }
 
-  const tile = (value, label) => h("div", { class: "stat" }, h("span", { class: "stat-value" }, value), h("span", { class: "stat-label" }, label));
+  const buildTile = (value, label) => createElement("div", { class: "stat" }, createElement("span", { class: "stat-value" }, value), createElement("span", { class: "stat-label" }, label));
   const totals = state.update
-    ? [countChanges(result.sheet_music, sheetChange), countChanges(result.playbacks, playbackChange), countChanges(result.count_ins, countInChange)].reduce(
-        (sum, item) => ({ new: sum.new + item.new, changed: sum.changed + item.changed, unchanged: sum.unchanged + item.unchanged }),
+    ? [countChanges(checkResult.sheet_music, describeSheetMusicChange), countChanges(checkResult.playbacks, describePlaybackChange), countChanges(checkResult.count_ins, describeCountInChange)].reduce(
+        (sum, changeCounts) => ({ new: sum.new + changeCounts.new, changed: sum.changed + changeCounts.changed, unchanged: sum.unchanged + changeCounts.unchanged }),
         { new: 0, changed: 0, unchanged: 0 },
       )
     : null;
   return [
-    pageTitle(state.update ? "Überblick der Änderungen" : "Überblick", null),
+    buildPageTitle(state.update ? "Überblick der Änderungen" : "Überblick", null),
     totals
-      ? h(
+      ? createElement(
           "div",
           { class: "stats" },
-          tile(String(totals.new), "Neu"),
-          tile(String(totals.changed), "Geändert"),
-          tile(String(totals.unchanged), "Unverändert"),
-          tile(formatBytes(totalBytes), "Größe"),
+          buildTile(String(totals.new), "Neu"),
+          buildTile(String(totals.changed), "Geändert"),
+          buildTile(String(totals.unchanged), "Unverändert"),
+          buildTile(formatBytes(totalBytes), "Größe"),
         )
-      : h(
+      : createElement(
           "div",
           { class: "stats" },
-          tile(String(result.sheet_music.length), "Noten"),
-          tile(String(result.playbacks.length), result.playbacks.length === 1 ? "Playback" : "Playbacks"),
-          tile(String(result.count_ins.length), "Einzähler"),
-          tile(formatBytes(totalBytes), "Größe"),
+          buildTile(String(checkResult.sheet_music.length), "Noten"),
+          buildTile(String(checkResult.playbacks.length), checkResult.playbacks.length === 1 ? "Playback" : "Playbacks"),
+          buildTile(String(checkResult.count_ins.length), "Einzähler"),
+          buildTile(formatBytes(totalBytes), "Größe"),
         ),
-    h(
+    createElement(
       "section",
       { class: "card" },
-      h(
+      createElement(
         "dl",
         { class: "facts" },
-        h("dt", {}, "Song"),
-        h("dd", {}, result.song_name),
-        h("dt", {}, "Kategorie"),
-        h("dd", {}, category?.name ?? "–"),
-        state.update ? [h("dt", {}, "Aktualisiert"), h("dd", {}, ownValue(updateModeSummaries, state.update.mode) ?? "–")] : null,
-        h("dt", {}, "Playbacks"),
-        h(
+        createElement("dt", {}, "Song"),
+        createElement("dd", {}, checkResult.song_name),
+        createElement("dt", {}, "Kategorie"),
+        createElement("dd", {}, category?.name ?? "–"),
+        state.update ? [createElement("dt", {}, "Aktualisiert"), createElement("dd", {}, getOwnValue(updateModeSummaries, state.update.mode) ?? "–")] : null,
+        createElement("dt", {}, "Playbacks"),
+        createElement(
           "dd",
           {},
-          result.playbacks.length === 0 ? "–" : null,
-          result.playbacks.length > 0
-            ? h(
+          checkResult.playbacks.length === 0 ? "–" : null,
+          checkResult.playbacks.length > 0
+            ? createElement(
                 "ul",
                 { class: "plain" },
-                result.playbacks.map((playback) => {
-                  const settings = state.settings.get(playback.path);
-                  const names = [...settings.ids]
+                checkResult.playbacks.map((playback) => {
+                  const visibility = state.visibilityByPath.get(playback.path);
+                  const instrumentNames = [...visibility.ids]
                     .map((id) => state.reference.instruments.find((instrument) => instrument.id === id))
                     .filter(Boolean)
-                    .map(instrumentLabel)
+                    .map(formatNameWithTransposition)
                     .join(", ");
                   const audience =
-                    settings.mode === "all" ? "für alle" : settings.mode === "only" ? `nur für ${names || "…"}` : `für alle außer ${names || "…"}`;
-                  return h("li", {}, h("strong", {}, playback.type), h("span", { class: "muted" }, ` · ${audience}`));
+                    visibility.mode === "all" ? "für alle" : visibility.mode === "only" ? `nur für ${instrumentNames || "…"}` : `für alle außer ${instrumentNames || "…"}`;
+                  return createElement("li", {}, createElement("strong", {}, playback.type), createElement("span", { class: "muted" }, ` · ${audience}`));
                 }),
               )
             : null,
         ),
-        publisher.name || publisher.url
+        publisherFacts.name || publisherFacts.url
           ? [
-              h("dt", {}, "Verlagsnoten"),
-              h(
+              createElement("dt", {}, "Verlagsnoten"),
+              createElement(
                 "dd",
                 { class: "publisher-facts" },
-                publisher.name ? h("span", {}, publisher.name) : null,
-                publisher.url ? publisherLink(publisher.url, publisher.host) : null,
+                publisherFacts.name ? createElement("span", {}, publisherFacts.name) : null,
+                publisherFacts.url ? buildPublisherLink(publisherFacts.url, publisherFacts.host) : null,
               ),
             ]
           : null,
-        renamed > 0 ? [h("dt", {}, "Korrekturen"), h("dd", {}, plural(renamed, "Dateiname", "Dateinamen"))] : null,
-        state.excluded.size > 0
+        renamedCount > 0 ? [createElement("dt", {}, "Korrekturen"), createElement("dd", {}, formatCount(renamedCount, "Dateiname", "Dateinamen"))] : null,
+        state.excludedPaths.size > 0
           ? [
-              h("dt", {}, "Ausgelassen"),
-              h(
+              createElement("dt", {}, "Ausgelassen"),
+              createElement(
                 "dd",
                 {},
-                h(
+                createElement(
                   "details",
                   {},
-                  h("summary", {}, plural(state.excluded.size, "Datei oder Ordner", "Dateien oder Ordner")),
-                  h(
+                  createElement("summary", {}, formatCount(state.excludedPaths.size, "Datei oder Ordner", "Dateien oder Ordner")),
+                  createElement(
                     "ul",
                     { class: "plain small" },
-                    [...state.excluded].sort().map((path) =>
-                      h(
+                    [...state.excludedPaths].sort().map((path) =>
+                      createElement(
                         "li",
                         {},
-                        h("span", { class: "path" }, path),
+                        createElement("span", { class: "path" }, path),
                         " ",
-                        h("button", { class: "link", type: "button", onclick: () => includePath(path) }, "wieder aufnehmen"),
+                        createElement("button", { class: "link", type: "button", onclick: () => includePath(path) }, "wieder aufnehmen"),
                       ),
                     ),
                   ),
@@ -3485,65 +3100,543 @@ function renderOverviewStep() {
           : null,
       ),
     ),
-    upload?.status === "demo" ? null : songWaitingForRelease() ? waitingSongRelease() : releaseSection(running),
+    upload?.status === "demo" ? null : isSongPendingRelease() ? buildPendingReleaseCard() : buildReleaseSection(isRunning),
     upload?.status === "demo"
-      ? h(
+      ? createElement(
           "section",
           { class: "card outcome" },
-          h("h2", {}, "Testmodus"),
-          h("p", { class: "muted" }, `${upload.paths.length} Dateien würden hochgeladen:`),
-          h("pre", { class: "manifest" }, JSON.stringify(upload.manifest, null, 2)),
-          h("button", { class: "button", type: "button", onclick: () => { state.upload = null; render(); } }, "Schließen"),
+          createElement("h2", {}, "Testmodus"),
+          createElement("p", { class: "muted" }, `${upload.paths.length} Dateien würden hochgeladen:`),
+          createElement("pre", { class: "manifest" }, JSON.stringify(upload.manifest, null, 2)),
+          createElement(
+            "button",
+            {
+              class: "button",
+              type: "button",
+              onclick: () => {
+                state.upload = null;
+                render();
+              },
+            },
+            "Schließen",
+          ),
         )
-      : uploadCard(),
-    pageNavigation({ back: !running }),
+      : buildUploadCard(),
+    buildPageNavigation({ canGoBack: !isRunning }),
   ];
 }
 
-function render() {
-  const renderers = [renderFolderStep, renderCategoryStep, renderSheetMusicStep, renderPlaybacksStep, renderOverviewStep];
-  if (!stepAvailable(state.step)) state.step = stepAvailable(1) ? 1 : 0;
-  while (stepHidden(state.step)) state.step++;
-  const busy = state.checking && state.step >= 2;
-  const content = busy
-    ? [h("section", { class: "card busy" }, h("span", { class: "spinner", "aria-hidden": "true" }), h("p", { class: "hint", role: "status" }, "Prüfe Dateien …"))]
-    : renderers[state.step]();
-  root.replaceChildren(header(true), h("main", { class: "shell" }, content));
-  layoutTimelines();
-  updatePlayer();
-  saveDraft();
+function describeUploadOutcome(upload, songName) {
+  if (!upload.isUpdate) return `„${songName}“ erscheint am ${formatReleaseDay(upload.releaseDay)} in der App.`;
+  if (!upload.hasRowChanges) return `Verlag und Link von „${songName}“ sind geändert und gelten sofort.`;
+  if (!upload.releaseAt) return `Die Änderungen an „${songName}“ sind gespeichert.`;
+  if (isSongPendingRelease()) return `Die Änderungen gelten sofort. „${songName}“ erscheint am ${formatReleaseMoment(upload.releaseAt)} in der App.`;
+  return `Die Änderungen an „${songName}“ erscheinen am ${formatReleaseMoment(upload.releaseAt)} in der App. Bis dahin bleibt der alte Stand sichtbar.`;
 }
 
-async function start() {
-  try {
-    state.reference = await loadReference();
-    signedIn = true;
-    if (state.result && state.upload == null) {
-      await runCheck();
-    } else {
+function buildPendingReleaseCard() {
+  return createElement(
+    "section",
+    { class: "card" },
+    createElement("h2", {}, "Freigabe"),
+    createElement(
+      "p",
+      { class: "muted" },
+      `„${state.songName}“ wartet noch auf seine Freigabe am ${formatReleaseMoment(parseServerTime(state.update.existingSong.release_at))}. Die Änderungen gelten deshalb sofort. Ändern sich Noten, Playbacks oder Einzähler, rückt die Freigabe auf frühestens 24 Stunden danach, ein späterer Termin bleibt.`,
+    ),
+  );
+}
+
+function resetSong() {
+  state.songName = null;
+  state.files = [];
+  state.folders = null;
+  resetCheckState();
+  state.folderError = null;
+  state.checkError = null;
+  inspectionCache.clear();
+  stopPlayer();
+  decodedAudio.clear();
+  goToStep(0);
+}
+
+/** Nimmt den ausgelassenen [path] wieder auf und prüft neu */
+function includePath(path) {
+  state.excludedPaths.delete(path);
+  runCheck();
+}
+
+function buildManifest() {
+  if (state.update) return buildUpdateManifest();
+  const checkResult = state.checkResult;
+  return {
+    category_id: state.categoryId,
+    song_name: checkResult.song_name,
+    release_at: state.release.mode === "date" ? createBerlinDate(state.release.date, releaseHour).toISOString() : null,
+    publisher_name: checkPublisherName().name ?? null,
+    publisher_url: checkPublisherUrl().url ?? null,
+    count_ins: checkResult.count_ins.map(buildCountInManifestEntry),
+    playbacks: checkResult.playbacks.map((playback) => buildPlaybackManifestEntry(playback, playback.path)),
+    sheet_music: checkResult.sheet_music.map(buildSheetMusicManifestEntry),
+  };
+}
+
+function buildUpdateManifest() {
+  const checkResult = state.checkResult;
+  const createChangedFilter = (describeChange) => (item) => describeChange(item).status !== "unchanged";
+  return {
+    song_id: state.update.songId,
+    release_at: state.release.mode === "date" && !isSongPendingRelease() ? createBerlinDate(state.release.date, releaseHour).toISOString() : null,
+    publisher_name: checkPublisherName().name ?? null,
+    publisher_url: checkPublisherUrl().url ?? null,
+    count_ins: checkResult.count_ins.filter(createChangedFilter(describeCountInChange)).map(buildCountInManifestEntry),
+    playbacks: checkResult.playbacks
+      .filter(createChangedFilter(describePlaybackChange))
+      .map((playback) => buildPlaybackManifestEntry(playback, describePlaybackChange(playback).hasFileChanged ? playback.path : null)),
+    sheet_music: checkResult.sheet_music.filter(createChangedFilter(describeSheetMusicChange)).map(buildSheetMusicManifestEntry),
+  };
+}
+
+function buildPlaybackManifestEntry(playback, manifestPath) {
+  const visibility = state.visibilityByPath.get(playback.path);
+  return {
+    path: manifestPath,
+    type: playback.type,
+    duration_ms: playback.duration_ms,
+    instrument_mode: visibility.mode,
+    instrument_ids: visibility.mode === "all" ? [] : [...visibility.ids].sort((left, right) => left - right),
+    letters: playback.letters,
+  };
+}
+
+/** Baut den Manifest-Eintrag eines Einzählers aus Pfad, Name und Länge */
+function buildCountInManifestEntry(countIn) {
+  return { path: countIn.path, name: countIn.name, duration_ms: countIn.duration_ms };
+}
+
+/** Baut den Manifest-Eintrag einer Notendatei aus Pfad, Stimme und Level */
+function buildSheetMusicManifestEntry(sheetMusic) {
+  return { path: sheetMusic.path, part_id: sheetMusic.part_id, level_id: sheetMusic.level_id };
+}
+
+function listManifestPaths(manifest) {
+  return [
+    ...manifest.count_ins.map((entry) => entry.path),
+    ...manifest.playbacks.map((entry) => entry.path),
+    ...manifest.sheet_music.map((entry) => entry.path),
+  ].filter(Boolean);
+}
+
+function buildReleaseSection(isDisabled) {
+  const earliestDay = findEarliestReleaseDay();
+  const release = state.release;
+  const chooseMode = (mode) => {
+    release.mode = mode;
+    if (mode === "date" && release.date === "") release.date = earliestDay;
+    if (mode === "date") release.month = release.date.slice(0, 7);
+    render();
+  };
+  return createElement(
+    "section",
+    { class: `card release${release.mode === "date" ? " with-calendar" : ""}` },
+    createElement(
+      "div",
+      { class: "release-options" },
+      createElement("h2", {}, state.update ? "Freigabe der Änderungen" : "Freigabe"),
+      createElement(
+        "div",
+        { class: "option-list", role: "group", "aria-label": "Freigabe" },
+        [
+          ["earliest", "Frühestmöglich", formatReleaseDay(earliestDay)],
+          ["date", "An einem bestimmten Tag", release.mode === "date" && isReleaseDateValid() ? formatReleaseDay(release.date) : "im Kalender wählen"],
+        ].map(([mode, label, detail]) =>
+          createElement(
+            "button",
+            { type: "button", class: "option", disabled: isDisabled, "aria-pressed": String(release.mode === mode), onclick: () => chooseMode(mode) },
+            createElement("span", { class: "option-dot", "aria-hidden": "true" }),
+            createElement("span", { class: "option-text" }, createElement("span", { class: "option-label" }, label), createElement("span", { class: "option-detail" }, detail)),
+          ),
+        ),
+      ),
+      release.mode === "date" && !isReleaseDateValid() ? createElement("p", { class: "form-error" }, `Frühestens ${formatReleaseDay(earliestDay)}`) : null,
+    ),
+    release.mode === "date" ? buildReleaseCalendar(earliestDay, isDisabled) : null,
+  );
+}
+
+function buildReleaseCalendar(earliestDay, isDisabled) {
+  const release = state.release;
+  const [year, month] = release.month.split("-").map(Number);
+  const firstWeekday = (new Date(Date.UTC(year, month - 1, 1)).getUTCDay() + 6) % 7;
+  const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  const berlinNow = splitBerlinDate(new Date());
+  const today = formatDay(berlinNow.year, berlinNow.month, berlinNow.day);
+  const monthTitle = new Intl.DateTimeFormat("de-DE", { month: "long", year: "numeric", timeZone: "UTC" }).format(new Date(Date.UTC(year, month - 1, 1)));
+  const showMonth = (day) => {
+    release.month = day.slice(0, 7);
+    render();
+  };
+  const selectDay = (day) => {
+    release.date = day;
+    release.month = day.slice(0, 7);
+    render();
+    root.querySelector(`.calendar-day[data-day="${day}"]`)?.focus();
+  };
+  const onKeyDown = (event) => {
+    const offsets = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -7, ArrowDown: 7 };
+    const offset = offsets[event.key];
+    const currentDay = event.target.dataset?.day;
+    if (!offset || !currentDay) return;
+    event.preventDefault();
+    const targetDay = shiftDay(currentDay, offset);
+    if (targetDay < earliestDay) return;
+    if (targetDay.slice(0, 7) !== release.month) {
+      release.month = targetDay.slice(0, 7);
       render();
     }
-  } catch (error) {
-    if (error instanceof SessionExpired) return;
-    root.replaceChildren(
-      header(),
-      h(
-        "main",
-        { class: "shell narrow" },
-        h(
-          "section",
-          { class: "card" },
-          h("h1", {}, "Server nicht erreichbar"),
-          h("p", { class: "muted" }, "Kategorien und Instrumente nicht geladen."),
-          h("button", { class: "button primary", type: "button", onclick: start }, "Erneut versuchen"),
+    root.querySelector(`.calendar-day[data-day="${targetDay}"]`)?.focus();
+  };
+  const firstOpenDay = earliestDay.startsWith(release.month) ? earliestDay : formatDay(year, month, 1);
+  const focusDay = release.date.startsWith(release.month) ? release.date : firstOpenDay;
+  const cells = [];
+  for (let index = 0; index < firstWeekday; index++) cells.push(createElement("span", { class: "calendar-blank" }));
+  for (let dayOfMonth = 1; dayOfMonth <= daysInMonth; dayOfMonth++) {
+    const day = formatDay(year, month, dayOfMonth);
+    const isSelected = day === release.date;
+    cells.push(
+      createElement(
+        "button",
+        {
+          type: "button",
+          class: `calendar-day${isSelected ? " selected" : ""}${day === today ? " today" : ""}`,
+          "data-day": day,
+          "aria-pressed": String(isSelected),
+          "aria-label": formatReleaseDay(day),
+          tabindex: day === focusDay ? "0" : "-1",
+          disabled: isDisabled || day < earliestDay,
+          onclick: () => selectDay(day),
+        },
+        String(dayOfMonth),
+      ),
+    );
+  }
+  const previousMonthStart = formatDay(year, month - 1, 1);
+  const nextMonthStart = formatDay(year, month + 1, 1);
+  return createElement(
+    "div",
+    { class: "calendar" },
+    createElement(
+      "div",
+      { class: "calendar-head" },
+      createElement("span", { class: "calendar-title" }, monthTitle),
+      createElement(
+        "span",
+        { class: "calendar-nav" },
+        createElement("button", { type: "button", class: "calendar-arrow", "aria-label": "Vorheriger Monat", disabled: isDisabled || previousMonthStart.slice(0, 7) < earliestDay.slice(0, 7), onclick: () => showMonth(previousMonthStart) }, "‹"),
+        createElement("button", { type: "button", class: "calendar-arrow", "aria-label": "Nächster Monat", disabled: isDisabled, onclick: () => showMonth(nextMonthStart) }, "›"),
+      ),
+    ),
+    createElement(
+      "div",
+      { class: "calendar-grid", role: "group", "aria-label": monthTitle, onkeydown: onKeyDown },
+      weekdayNames.map((name) => createElement("span", { class: "calendar-weekday", "aria-hidden": "true" }, name)),
+      cells,
+    ),
+  );
+}
+
+/** Verschiebt den Tag [day] im Format „JJJJ-MM-TT“ um [offset] Tage */
+function shiftDay(day, offset) {
+  const [year, month, dayOfMonth] = day.split("-").map(Number);
+  return formatDay(year, month, dayOfMonth + offset);
+}
+
+function buildUploadCard() {
+  const checkResult = state.checkResult;
+  const upload = state.upload;
+  const isRunning = upload?.status === "running";
+  const blockingReasons = listBlockingReasons();
+  const isOpen = (message) => message.severity === "error" || !state.confirmedWarnings.has(buildWarningKey(message));
+  const invalidPlaybackCount = checkResult.playbacks.filter((playback) => !hasValidVisibility(playback)).length;
+  const sections = [
+    {
+      title: "Allgemein",
+      messages: listAreaMessages("overview").filter(isOpen),
+      notes: state.update
+        ? hasUpdateChanges()
+          ? []
+          : ["Keine Änderungen gegenüber dem Stand in der App"]
+        : checkResult.playbacks.length === 0 && checkResult.sheet_music.length === 0
+          ? ["Nichts zum Hochladen"]
+          : [],
+      renderRow: (message) => buildMessageRow(message, { shouldShowPath: true }),
+    },
+    {
+      title: "Noten",
+      step: 2,
+      messages: listAreaMessages("sheetMusic").filter(isOpen),
+      notes: listPublisherErrors().map((publisherError) => `Verlagsnoten: ${publisherError}`),
+      renderRow: buildBlockerRow,
+    },
+    {
+      title: "Playbacks",
+      step: 3,
+      messages: listAreaMessages("playbacks").filter(isOpen),
+      notes: invalidPlaybackCount > 0 ? [`Instrument wählen bei ${formatCount(invalidPlaybackCount, "Playback", "Playbacks")}`] : [],
+      renderRow: buildBlockerRow,
+    },
+    { title: "Freigabe", messages: [], notes: isReleaseDateValid() ? [] : ["Tag wählen (oben)"], renderRow: buildBlockerRow },
+  ].filter((section) => section.messages.length > 0 || section.notes.length > 0);
+
+  const openMessages = sections.flatMap((section) => section.messages);
+  const errorCount = openMessages.filter((message) => message.severity === "error").length;
+  const warningCount = openMessages.length - errorCount;
+  const summary = [errorCount > 0 ? formatCount(errorCount, "Fehler", "Fehler") : null, warningCount > 0 ? `${formatCount(warningCount, "Warnung", "Warnungen")} offen` : null]
+    .filter(Boolean)
+    .join(" · ");
+  const isReady = sections.length === 0;
+  return createElement(
+    "section",
+    { class: "card upload" },
+    createElement(
+      "div",
+      { class: "section-head" },
+      createElement("h2", {}, "Hochladen"),
+      isReady
+        ? createElement("span", { class: "blockers-summary ready" }, "Bereit zum Hochladen")
+        : summary
+          ? createElement("span", { class: `blockers-summary${errorCount > 0 ? " error" : ""}` }, summary)
+          : null,
+    ),
+    sections.map((section) =>
+      createElement(
+        "div",
+        { class: "blocker-section" },
+        createElement(
+          "div",
+          { class: "blocker-head" },
+          createElement("h3", {}, section.title),
+          section.step ? createElement("button", { class: "link", type: "button", onclick: () => goToStep(section.step) }, "→ zur Seite") : null,
+        ),
+        createElement(
+          "ul",
+          { class: "messages blocker-list" },
+          section.step ? capBlockerItems(buildBlockerList(section.messages, section.renderRow)) : buildBlockerList(section.messages, section.renderRow),
+          section.notes.map(buildBlockerNote),
+        ),
+      ),
+    ),
+    createElement(
+      "div",
+      { class: "upload-footer" },
+      upload?.status === "failed" ? createElement("p", { class: "form-error", role: "alert" }, upload.text) : null,
+      isRunning
+        ? createElement(
+            "div",
+            { class: "progress", role: "progressbar", "aria-label": "Upload", "aria-valuemin": "0", "aria-valuemax": "100", "aria-valuenow": String(Math.round(upload.progress * 100)) },
+            createElement("div", { class: "progress-bar", style: `width: ${Math.round(upload.progress * 100)}%` }),
+            createElement("span", { class: "progress-label" }, `${Math.round(upload.progress * 100)} %`),
+          )
+        : null,
+      createElement(
+        "div",
+        { class: "upload-action" },
+        createElement(
+          "button",
+          { class: "button primary large", type: "button", disabled: blockingReasons.length > 0 || isRunning, onclick: startUpload },
+          isRunning ? "Lädt hoch …" : isDemo ? "Manifest anzeigen" : state.update ? "Änderungen hochladen" : "Hochladen",
+        ),
+        blockingReasons.length > 0 ? createElement("span", { class: "muted small" }, "Erst die Punkte oben erledigen") : null,
+      ),
+    ),
+  );
+}
+
+function listBlockingReasons() {
+  const checkResult = state.checkResult;
+  if (!checkResult) return [{ text: "Noch nicht geprüft", step: 1 }];
+  const reasons = [];
+  for (const [area, step, title] of [
+    ["sheetMusic", 2, "Noten"],
+    ["playbacks", 3, "Playbacks"],
+    ["overview", 4, "Allgemein"],
+  ]) {
+    const counts = countAreaMessages(area);
+    if (counts.errorCount > 0) reasons.push({ text: `${title}: ${formatCount(counts.errorCount, "Fehler", "Fehler")}`, step });
+    if (counts.openWarningCount > 0) reasons.push({ text: `${title}: ${formatCount(counts.openWarningCount, "Warnung", "Warnungen")} offen`, step });
+  }
+  const invalidPlaybackCount = checkResult.playbacks.filter((playback) => !hasValidVisibility(playback)).length;
+  if (invalidPlaybackCount > 0) {
+    reasons.push({ text: `Instrument wählen bei ${formatCount(invalidPlaybackCount, "Playback", "Playbacks")}`, step: 3 });
+  }
+  for (const publisherError of listPublisherErrors()) {
+    reasons.push({ text: `Verlagsnoten: ${publisherError}`, step: 2 });
+  }
+  if (!isReleaseDateValid()) {
+    reasons.push({ text: "Freigabe: Tag wählen", step: 4 });
+  }
+  if (state.update) {
+    if (!hasUpdateChanges()) reasons.push({ text: "Keine Änderungen", step: 0 });
+  } else if (checkResult.playbacks.length === 0 && checkResult.sheet_music.length === 0) {
+    reasons.push({ text: "Nichts zum Hochladen", step: 0 });
+  }
+  return reasons;
+}
+
+function buildBlockerRow(message) {
+  return createElement(
+    "li",
+    { class: `message ${message.severity}` },
+    createElement("span", { class: "message-icon", "aria-hidden": "true" }, message.severity === "warning" ? "!" : "×"),
+    createElement(
+      "div",
+      { class: "message-body" },
+      createElement(
+        "p",
+        { class: "message-text" },
+        message.path ? createElement("span", { class: "blocker-file" }, getBaseName(message.path), message.line ? ` · Z. ${message.line}` : "") : null,
+        message.text,
+      ),
+    ),
+  );
+}
+
+function buildBlockerNote(text) {
+  return createElement(
+    "li",
+    { class: "message note" },
+    createElement("span", { class: "message-icon", "aria-hidden": "true" }, "·"),
+    createElement("div", { class: "message-body" }, createElement("p", { class: "message-text" }, text)),
+  );
+}
+
+function buildBlockerList(messages, renderRow) {
+  const orderedMessages = orderMessages(messages);
+  const countByGroupKey = countGroupKeys(orderedMessages);
+  const shownKeys = new Set();
+  const listItems = [];
+  for (const message of orderedMessages) {
+    const key = buildGroupKey(message);
+    if (countByGroupKey.get(key) < minimumGroupSize) {
+      listItems.push(renderRow(message));
+      continue;
+    }
+    if (shownKeys.has(key)) continue;
+    shownKeys.add(key);
+    const groupMessages = orderedMessages.filter((candidate) => buildGroupKey(candidate) === key);
+    listItems.push(
+      createElement(
+        "li",
+        { class: `message ${message.severity} blocker-group` },
+        createElement("span", { class: "message-icon", "aria-hidden": "true" }, message.severity === "warning" ? "!" : "×"),
+        createElement(
+          "details",
+          { class: "message-body" },
+          createElement("summary", {}, getOwnValue(groupTitles, message.code) ?? message.text, createElement("span", { class: "count" }, String(groupMessages.length))),
+          createElement("ul", { class: "messages inline-messages" }, groupMessages.map(renderRow)),
         ),
       ),
     );
   }
+  return listItems;
 }
 
-window.addEventListener("resize", layoutTimelines);
-document.fonts?.ready.then(layoutTimelines);
+function capBlockerItems(listItems) {
+  if (listItems.length <= blockerPreviewCount + 1) return listItems;
+  return [
+    ...listItems.slice(0, blockerPreviewCount),
+    createElement(
+      "li",
+      { class: "blocker-more" },
+      createElement("details", {}, createElement("summary", {}, `${listItems.length - blockerPreviewCount} weitere anzeigen`), createElement("ul", { class: "messages inline-messages" }, listItems.slice(blockerPreviewCount))),
+    ),
+  ];
+}
+
+function startUpload() {
+  const manifest = buildManifest();
+  const paths = listManifestPaths(manifest);
+  if (isDemo) {
+    state.upload = { status: "demo", manifest, paths };
+    render();
+    return;
+  }
+  const filesByPath = new Map(state.files.map((entry) => [entry.path, entry.file]));
+  const formData = new FormData();
+  formData.append("manifest", JSON.stringify(manifest));
+  formData.append("paths", JSON.stringify(paths));
+  for (const path of paths) formData.append("files", filesByPath.get(path), getBaseName(path));
+
+  state.upload = { status: "running", progress: 0 };
+  render();
+
+  const isUpdate = state.update != null;
+  const uploadRequest = new XMLHttpRequest();
+  uploadRequest.open("POST", isUpdate ? "/api/update" : "/api/upload");
+  uploadRequest.upload.addEventListener("progress", (event) => {
+    if (!event.lengthComputable) return;
+    state.upload.progress = event.loaded / event.total;
+    updateProgress();
+  });
+  uploadRequest.addEventListener("load", () => {
+    if (uploadRequest.status === 201) {
+      let releaseAt = null;
+      try {
+        releaseAt = isUpdate ? parseServerTime(JSON.parse(uploadRequest.responseText).release_at) : null;
+      } catch {
+        releaseAt = null;
+      }
+      state.upload = { status: "done", releaseDay: getReleaseDay(), releaseAt, isUpdate, hasRowChanges: hasManifestRowChanges(manifest) };
+      clearDraft();
+    } else if (uploadRequest.status === 401) {
+      state.upload = { status: "failed", text: "Nicht hochgeladen, weil die Anmeldung abgelaufen war. Bitte erneut hochladen." };
+      render();
+      renderLogin("Anmeldung abgelaufen. Bitte neu anmelden.");
+      return;
+    } else {
+      let errorCode = null;
+      try {
+        errorCode = JSON.parse(uploadRequest.responseText).error;
+      } catch {
+        errorCode = null;
+      }
+      state.upload = {
+        status: "failed",
+        text: getOwnValue(uploadErrors, errorCode) ?? `Upload fehlgeschlagen (${uploadRequest.status}).`,
+      };
+    }
+    render();
+  });
+  uploadRequest.addEventListener("error", () => {
+    state.upload = { status: "failed", text: "Keine Verbindung zum Server." };
+    render();
+  });
+  uploadRequest.send(formData);
+}
+
+/** Gibt den gewählten Freigabetag zurück, bei „Frühestmöglich“ den frühesten */
+function getReleaseDay() {
+  return state.release.mode === "date" ? state.release.date : findEarliestReleaseDay();
+}
+
+/** Prüft, ob das Manifest Einzähler, Playbacks oder Noten ändert, nicht nur den Verlag */
+function hasManifestRowChanges(manifest) {
+  return manifest.count_ins.length + manifest.playbacks.length + manifest.sheet_music.length > 0;
+}
+
+function updateProgress() {
+  const progressBar = document.querySelector(".progress-bar");
+  const progressLabel = document.querySelector(".progress-label");
+  if (!progressBar || !progressLabel) return;
+  const percent = Math.round(state.upload.progress * 100);
+  progressBar.style.width = `${percent}%`;
+  progressBar.parentElement.setAttribute("aria-valuenow", String(percent));
+  progressLabel.textContent = `${percent} %`;
+}
+
+// Start
+window.addEventListener("resize", layOutTimelines);
+document.fonts?.ready.then(layOutTimelines);
 document.addEventListener("visibilitychange", async () => {
   if (document.visibilityState !== "visible") return;
   await checkSession();
@@ -3551,6 +3644,6 @@ document.addEventListener("visibilitychange", async () => {
 });
 setInterval(() => {
   if (document.visibilityState === "visible") checkSession();
-}, sessionCheckIntervalMs);
+}, sessionCheckIntervalMilliseconds);
 
 start();
