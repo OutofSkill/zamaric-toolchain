@@ -167,6 +167,10 @@ const fileChecks = { // Titel und Erklärung der Dateiprüfungen aus /api/file-c
     title: "MP3 nicht lesbar oder andere Länge",
     text: "Mit mutagen gelesen, Länge mehr als 50 ms neben der DB.",
   },
+  mp3_variable_bitrate: {
+    title: "MP3 mit wechselnder Bitrate",
+    text: "Frames mit mehr als einer Bitrate (VBR), Sprünge zu Buchstaben landen ungenau.",
+  },
   pdf_invalid: {
     title: "PDF unvollständig",
     text: "Beginnt nicht mit %PDF oder ohne %%EOF am Ende.",

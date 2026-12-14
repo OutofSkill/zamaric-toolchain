@@ -20,6 +20,7 @@ from board import run_in_transaction
 from database import get_now_iso
 from errors import ApiError
 from file_content import PDF_END_WINDOW_BYTES, PDF_START, InvalidFileContent, has_pdf_end, is_pdf_start, read_mp3_duration_milliseconds
+from mp3_bitrate_scan import InvalidMp3Frames, Mp3BitrateScan, scan_mp3_bitrates
 from queries import select_all
 import sessions
 from sessions import Session, get_fresh_client, require_session_and_extend, require_session_without_extending
@@ -34,13 +35,15 @@ router = APIRouter()  # Routen der Dateiprüfungen, eingebunden in main.py
 # Prüfungen und Tabellen
 SHA256_CHECK = "sha256_mismatch"  # Prüfname für den Prüfsummenvergleich R2 gegen DB
 MP3_CHECK = "mp3_invalid"  # Prüfname für lesbare MP3 mit passender Länge
+VARIABLE_BITRATE_CHECK = "mp3_variable_bitrate"  # Prüfname für MP3 mit wechselnder Bitrate (VBR)
 PDF_CHECK = "pdf_invalid"  # Prüfname für PDF-Anfang und PDF-Ende
 TABLES_BY_CHECK = {  # Geprüfte Tabellen je Dateiprüfung
     SHA256_CHECK: ("count_in", "playback", "sheet_music"),
     MP3_CHECK: ("count_in", "playback"),
+    VARIABLE_BITRATE_CHECK: ("count_in", "playback"),
     PDF_CHECK: ("sheet_music",),
 }
-FileCheckName = Literal["sha256_mismatch", "mp3_invalid", "pdf_invalid"]  # Erlaubte Prüfnamen im Request
+FileCheckName = Literal["sha256_mismatch", "mp3_invalid", "mp3_variable_bitrate", "pdf_invalid"]  # Erlaubte Prüfnamen im Request
 
 TABLE_COLUMNS = {  # Gelesene Spalten je Tabelle
     "count_in": "id, song_id, path, sha256, duration_ms, release_at",
@@ -84,6 +87,8 @@ class FileInspection:
     last_bytes: bytes  # Letzte Bytes für das PDF-Ende
     duration_milliseconds: int | None  # Gemessene MP3-Länge, None ohne Messung oder bei Fehler
     mp3_error: str | None  # Fehlertext beim Lesen der MP3
+    bitrate_scan: Mp3BitrateScan | None  # Bitraten der MP3-Frames, None ohne Scan oder bei Fehler
+    bitrate_error: str | None  # Fehlertext beim Lesen der MP3-Frames
 
 
 # Stand abfragen
@@ -168,7 +173,13 @@ async def run_file_checks(session: Session) -> None:
                 logger.info("Dateiprüfungen abgebrochen, Session vorbei")
                 return
             try:
-                inspection = await inspect_file(await get_fresh_client(session), bucket, row["path"], MP3_CHECK in row_checks)
+                inspection = await inspect_file(
+                    await get_fresh_client(session),
+                    bucket,
+                    row["path"],
+                    MP3_CHECK in row_checks,
+                    VARIABLE_BITRATE_CHECK in row_checks,
+                )
             except ApiError as error:
                 if error.code in STOPPING_ERROR_CODES:
                     raise
@@ -285,10 +296,13 @@ async def collect_files_to_check(
     return files_to_check
 
 
-async def inspect_file(client: AsyncClient, bucket: str, name: str, should_measure_mp3: bool) -> FileInspection:
+async def inspect_file(
+    client: AsyncClient, bucket: str, name: str, should_measure_mp3: bool, should_scan_bitrates: bool
+) -> FileInspection:
     hasher = hashlib.sha256()
     first_bytes = b""
     last_bytes = b""
+    should_spool = should_measure_mp3 or should_scan_bitrates
     with tempfile.SpooledTemporaryFile(max_size=MAXIMUM_SPOOL_BYTES) as spool:
         async with aclosing(stream_file(client, bucket, name)) as chunks:
             async for chunk in chunks:
@@ -296,7 +310,7 @@ async def inspect_file(client: AsyncClient, bucket: str, name: str, should_measu
                 if len(first_bytes) < len(PDF_START):
                     first_bytes = (first_bytes + chunk)[: len(PDF_START)]
                 last_bytes = (last_bytes + chunk)[-PDF_END_WINDOW_BYTES:]
-                if should_measure_mp3:
+                if should_spool:
                     spool.write(chunk)
         duration_milliseconds = None
         mp3_error = None
@@ -306,7 +320,15 @@ async def inspect_file(client: AsyncClient, bucket: str, name: str, should_measu
                 duration_milliseconds = await asyncio.to_thread(read_mp3_duration_milliseconds, spool)
             except InvalidFileContent as error:
                 mp3_error = str(error)
-    return FileInspection(hasher.hexdigest(), first_bytes, last_bytes, duration_milliseconds, mp3_error)
+        bitrate_scan = None
+        bitrate_error = None
+        if should_scan_bitrates:
+            spool.seek(0)
+            try:
+                bitrate_scan = await asyncio.to_thread(scan_mp3_bitrates, spool)
+            except InvalidMp3Frames as error:
+                bitrate_error = str(error)
+    return FileInspection(hasher.hexdigest(), first_bytes, last_bytes, duration_milliseconds, mp3_error, bitrate_scan, bitrate_error)
 
 
 def apply_check(check: str, row: dict, inspection: FileInspection) -> tuple[str, str] | None:
@@ -320,6 +342,14 @@ def apply_check(check: str, row: dict, inspection: FileInspection) -> tuple[str,
         if abs(inspection.duration_milliseconds - row["duration_ms"]) > DURATION_TOLERANCE_MILLISECONDS:
             return "warning", f"gemessen {inspection.duration_milliseconds} ms, DB {row['duration_ms']} ms"
         return None
+    if check == VARIABLE_BITRATE_CHECK:
+        if inspection.bitrate_error is not None:
+            return "error", f"MP3 {inspection.bitrate_error}"
+        scan = inspection.bitrate_scan
+        if not scan.is_variable_bitrate:
+            return None
+        header_note = "" if scan.has_bitrate_header else ", ohne Xing-Kopf"
+        return "warning", f"VBR, Ø {scan.average_kilobits_per_second} kbit/s, {min(scan.bitrates)}–{max(scan.bitrates)} kbit/s{header_note}"
     if not is_pdf_start(inspection.first_bytes):
         return "error", "beginnt nicht mit %PDF"
     if not has_pdf_end(inspection.last_bytes):

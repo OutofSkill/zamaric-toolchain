@@ -129,7 +129,7 @@ const unusedFiles = [ // Unbenutzte Dateien in den Buckets bis zur Bereinigung
   { bucket: "sheet_music", name: "c41d8e5f-2a7b-4e19-b6c3-9d0e1f2a3b44.pdf" },
 ];
 const hiddenFindings = new Map(); // Ausgeblendete Funde nach Schlüssel
-const fileCheckNames = ["sha256_mismatch", "mp3_invalid", "pdf_invalid"]; // Erlaubte Dateiprüfungen
+const fileCheckNames = ["sha256_mismatch", "mp3_invalid", "mp3_variable_bitrate", "pdf_invalid"]; // Erlaubte Dateiprüfungen
 const fileCheckFindings = { // Beispielfunde je Dateiprüfung
   sha256_mismatch: [
     { check_name: "sha256_mismatch", severity: "error", table_name: "playback", row_id: 412, song_id: 31, song_name: "Abendrot", song_release_at: null, release_at: null, bucket: "audio", path: "5b1c0e2a-8f8e-4d1f-9b2e-0c6a7d3e1f90.mp3", detail: "R2 9f2c41d0a7b3, DB 1e8a0c55f210" },
@@ -138,11 +138,14 @@ const fileCheckFindings = { // Beispielfunde je Dateiprüfung
     { check_name: "mp3_invalid", severity: "warning", table_name: "count_in", row_id: 120, song_id: 12, song_name: "Tequila", song_release_at: null, release_at: null, bucket: "audio", path: "a3f1c2d4-5e6f-4a7b-8c9d-0e1f2a3b4c5d.mp3", detail: "gemessen 2140 ms, DB 2210 ms" },
     { check_name: "mp3_invalid", severity: "error", table_name: "playback", row_id: 125, song_id: 12, song_name: "Tequila", song_release_at: null, release_at: formatIso(loadTime + 26 * hour), bucket: "audio", path: "c7d8e9f0-1a2b-4c3d-9e4f-5a6b7c8d9e0f.mp3", detail: "MP3 nicht lesbar: can't sync to MPEG frame" },
   ],
+  mp3_variable_bitrate: [
+    { check_name: "mp3_variable_bitrate", severity: "warning", table_name: "playback", row_id: 126, song_id: 12, song_name: "Tequila", song_release_at: null, release_at: null, bucket: "audio", path: "d4e5f6a7-b8c9-4d0e-8f1a-2b3c4d5e6f70.mp3", detail: "VBR, Ø 263 kbit/s, 96–320 kbit/s" },
+  ],
   pdf_invalid: [
     { check_name: "pdf_invalid", severity: "error", table_name: "sheet_music", row_id: 880, song_id: 44, song_name: "Sonnenaufgang", song_release_at: formatIso(loadTime + 5 * hour), release_at: null, bucket: "sheet_music", path: "e1f2a3b4-c5d6-4e7f-8a9b-0c1d2e3f4a5b.pdf", detail: "endet nicht mit %%EOF" },
   ],
 };
-const fileCheckTotals = { sha256_mismatch: 2030, mp3_invalid: 412, pdf_invalid: 1630 }; // Dateizahl je Dateiprüfung
+const fileCheckTotals = { sha256_mismatch: 2030, mp3_invalid: 412, mp3_variable_bitrate: 412, pdf_invalid: 1630 }; // Dateizahl je Dateiprüfung
 const fileCheckJob = { // Zustand des Dateiprüfungs-Laufs mit letzten Ergebnissen
   running: false,
   checks: ["pdf_invalid"],
@@ -165,6 +168,7 @@ const fileCheckJob = { // Zustand des Dateiprüfungs-Laufs mit letzten Ergebniss
   results: {
     sha256_mismatch: createFileCheckResult("sha256_mismatch", formatIso(loadTime - 2 * day)),
     mp3_invalid: createFileCheckResult("mp3_invalid", formatIso(loadTime - 2 * day)),
+    mp3_variable_bitrate: createFileCheckResult("mp3_variable_bitrate", formatIso(loadTime - 2 * day)),
     pdf_invalid: createFileCheckResult("pdf_invalid", formatIso(loadTime - 9 * day)),
   },
 };
