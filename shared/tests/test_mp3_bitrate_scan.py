@@ -3,7 +3,7 @@ import io
 import unittest
 
 # Eigene Dateien
-from mp3_bitrate_scan import InvalidMp3Frames, Mp3BitrateScan, scan_mp3_bitrates
+from mp3_bitrate_scan import InvalidMp3Frames, LameTag, Mp3BitrateScan, scan_mp3_bitrates
 
 MPEG1_BITRATE_INDEXES = {32: 1, 64: 5, 128: 9, 192: 11, 256: 13, 320: 14}  # Bitraten-Index je kbit/s, MPEG-1 Layer III
 MPEG2_BITRATE_INDEXES = {8: 1, 64: 8, 160: 14}  # Bitraten-Index je kbit/s, MPEG-2 Layer III
@@ -12,6 +12,8 @@ MPEG2_SAMPLE_RATES = (22050, 24000, 16000)  # Abtastraten in Hz je Index, MPEG-2
 SIDE_INFORMATION_BYTES = {(True, False): 32, (True, True): 17, (False, False): 17, (False, True): 9}  # Side-Info-Länge je (MPEG-1, Mono)
 APPLE_ID3_TAG_BYTES = 4096  # Länge des ID3v2-Tags samt Kopf in Apple-Exporten
 XING_FLAGS = b"\x00\x00\x00\x0f"  # Xing-Flags für Frames, Bytes, TOC und Qualität
+XING_FIELD_BYTES = ((0x01, 4), (0x02, 4), (0x04, 100), (0x08, 4))  # Flag und Länge der optionalen Xing-Felder
+LAME_FIELDS_BEFORE_DELAY_BYTES = 12  # Revision bis ABR-Bitrate zwischen Encoder-Kennung und Delay
 
 
 class Mp3BitrateScanTest(unittest.TestCase):
@@ -119,6 +121,41 @@ class Mp3BitrateScanTest(unittest.TestCase):
         with self.assertRaises(InvalidMp3Frames):
             scan(bytes([0xFF, 0xFB, 0x00, 0x00]) + bytes(400))
 
+    def test_sample_rate_and_channels_come_from_first_frame(self):
+        bitrate_scan = scan(build_frame(128, is_mono=True, sample_rate_index=1) * 2 + build_frame(320, is_mono=True, sample_rate_index=1))
+        self.assertEqual(bitrate_scan.sample_rate, 48000)
+        self.assertTrue(bitrate_scan.is_mono)
+        stereo_scan = scan(build_frame(320) * 2)
+        self.assertEqual(stereo_scan.sample_rate, 44100)
+        self.assertFalse(stereo_scan.is_mono)
+
+    def test_lame_tag_after_all_xing_fields(self):
+        bitrate_scan = scan(build_lame_header_frame(b"LAME3.100", 576, 1234) + build_frame(320) * 2 + build_frame(256))
+        self.assertEqual(bitrate_scan.lame_tag, LameTag(identifier="LAME3.100", delay=576, padding=1234))
+        self.assertEqual(bitrate_scan.frame_count, 3)
+
+    def test_lame_tag_offset_follows_xing_flags(self):
+        for flags in (0x00, 0x01, 0x03, 0x07, 0x0F):
+            with self.subTest(flags=flags):
+                bitrate_scan = scan(build_lame_header_frame(b"Lavc61.19", 576, 4095, flags=flags) + build_frame(320) * 2)
+                self.assertEqual(bitrate_scan.lame_tag, LameTag(identifier="Lavc61.19", delay=576, padding=4095))
+
+    def test_xing_header_without_lame_tag_has_none(self):
+        """Prüft, dass ein Xing-Kopf ohne Encoder-Kennung und eine Datei ohne Kopf kein LAME-Tag haben"""
+        self.assertIsNone(scan(build_header_frame(b"Xing", 64) + build_frame(320) * 2).lame_tag)
+        self.assertIsNone(scan(build_frame(320) * 2).lame_tag)
+
+    def test_lame_tag_with_unprintable_identifier_is_ignored(self):
+        """Prüft, dass Steuerzeichen in der Encoder-Kennung kein LAME-Tag ergeben"""
+        bitrate_scan = scan(build_lame_header_frame(b"\x01\x02garbage", 576, 0) + build_frame(320) * 2)
+        self.assertIsNone(bitrate_scan.lame_tag)
+
+    def test_lame_tag_cut_off_by_short_header_frame_is_ignored(self):
+        header_frame = build_lame_header_frame(b"LAME3.100", 576, 100, kilobits_per_second=32)[: len(build_frame(32))]
+        bitrate_scan = scan(header_frame + build_frame(320) * 2)
+        self.assertTrue(bitrate_scan.has_bitrate_header)
+        self.assertIsNone(bitrate_scan.lame_tag)
+
 
 def scan(mp3_bytes: bytes) -> Mp3BitrateScan:
     """Scannt [mp3_bytes] wie eine Datei"""
@@ -155,6 +192,13 @@ def build_header_frame(tag: bytes, kilobits_per_second: int, *, is_mpeg1: bool =
     """Baut einen Xing- oder Info-Kopf-Frame mit [tag] hinter der Side-Info"""
     payload = bytes(SIDE_INFORMATION_BYTES[(is_mpeg1, is_mono)]) + tag + XING_FLAGS
     return build_frame(kilobits_per_second, is_mpeg1=is_mpeg1, is_mono=is_mono, payload=payload)
+
+
+def build_lame_header_frame(identifier: bytes, delay: int, padding: int, *, flags: int = 0x0F, kilobits_per_second: int = 128) -> bytes:
+    xing_fields = b"".join(bytes(field_bytes) for flag, field_bytes in XING_FIELD_BYTES if flags & flag)
+    lame_section = identifier.ljust(9, b"\x00") + bytes(LAME_FIELDS_BEFORE_DELAY_BYTES) + ((delay << 12) | padding).to_bytes(3, "big")
+    payload = bytes(SIDE_INFORMATION_BYTES[(True, False)]) + b"Info" + flags.to_bytes(4, "big") + xing_fields + lame_section
+    return build_frame(kilobits_per_second, payload=payload)
 
 
 def build_id3v2_tag(body_bytes: int, *, has_footer: bool = False) -> bytes:

@@ -32,6 +32,7 @@ const errorMessages = { // Deutsche Fehlertexte je Fehlercode der API
   not_configured: "Nicht eingerichtet.",
   timeout: "Zeitüberschreitung.",
   too_large: "Zu groß.",
+  conversion_running: "Umwandlung läuft noch.",
   api_unreachable: "API nicht erreichbar.",
   network: "Pi nicht erreichbar.",
 };

@@ -145,8 +145,13 @@ def require_session_and_extend(request: Request) -> Session:
     Zählt als Aktivität und verlängert die Session.
     """
     session = require_session_without_extending(request)
-    session.last_used_at = time.monotonic()
+    extend_session(session)
     return session
+
+
+def extend_session(session: Session) -> None:
+    """Verlängert [session], als hätte der Browser gerade eine Anfrage geschickt"""
+    session.last_used_at = time.monotonic()
 
 
 def require_session_without_extending(request: Request) -> Session:

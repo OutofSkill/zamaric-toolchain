@@ -20,6 +20,29 @@ const fileCheckAbortReasons = { // Abbruchgründe der Dateiprüfungen als deutsc
   cancelled: "Container beendet",
   unexpected: "unerwarteter Fehler, siehe Log",
 };
+const mp3ConversionAbortReasons = { // Abbruchgründe der MP3-Umwandlung als deutscher Text
+  ...fileCheckAbortReasons,
+  storage_limit: "R2 wäre über 9,5 GB",
+};
+const mp3ConversionFailureReasons = { // Gründe, warum eine MP3 VBR bleibt, als deutscher Text
+  sha256_missing: "ohne Prüfsumme",
+  sha256_mismatch: "Prüfsumme weicht ab",
+  file_missing: "fehlt in R2",
+  storage_failed: "Speicher nicht erreichbar",
+  invalid_mp3: "MP3 nicht lesbar",
+  sample_rate_unsupported: "Abtastrate unter 32 kHz",
+  gapless_unsupported: "Gapless-Angaben nicht übertragbar",
+  too_short: "zu kurz zum Vergleichen",
+  leading_audio_cut: "Anfang würde abgeschnitten",
+  frame_count_mismatch: "zu wenige Frames",
+  ffmpeg_failed: "ffmpeg fehlgeschlagen",
+  ffmpeg_timeout: "ffmpeg länger als 5 min",
+  output_mismatch: "Ergebnis nicht wie erwartet",
+  offset_mismatch: "Zeitachse verschoben",
+  length_mismatch: "Länge weicht ab",
+  rehearsal_mark_beyond_end: "Buchstabe hinter dem Ende",
+  invalid_conversion: "von der DB abgelehnt",
+};
 const unusedFilesHint = "Nur Upload-Tool-Dateien, älter als 1 Std."; // Tooltip zu den unbenutzten Dateien
 const latencyRefreshMilliseconds = 60 * 1000; // Abstand zum Neuladen der Antwortzeiten
 const ciRefreshMilliseconds = 60 * 1000; // Abstand zum Nachsehen, solange ein CI-Lauf nicht fertig ist
@@ -1290,6 +1313,8 @@ export function renderDatabase(container, { signal } = {}) {
     unusedFiles: createElement("div", {}),
     sha256Backfill: createElement("div", { class: "db-checksums" }),
     fileCheckJob: createElement("div", { class: "db-checksums" }),
+    mp3Conversion: createElement("div", { class: "db-checksums" }),
+    mp3ConversionDetails: createElement("div", { class: "db-conversion" }),
     storage: createElement("div", {}),
     releases: createElement("div", {}),
     cron: createElement("div", {}),
@@ -1307,6 +1332,7 @@ export function renderDatabase(container, { signal } = {}) {
     shouldShowHidden: false,
     openRowIds: new Set(),
   };
+  const mp3ConversionState = { progress: null, originals: null, originalsError: null, isReverting: false, revertResult: null };
 
   const loadAll = () => {
     runAllChecks();
@@ -1317,6 +1343,8 @@ export function renderDatabase(container, { signal } = {}) {
     loadInto(slots.cron, life, "/api/cron", drawCron);
     sha256Backfill.poll();
     fileCheckJob.poll();
+    mp3Conversion.poll();
+    loadOriginals();
   };
 
   /** Lädt die Liste der unbenutzten Dateien neu */
@@ -1516,6 +1544,32 @@ export function renderDatabase(container, { signal } = {}) {
     shouldShowLastResult: true,
     buildRequestBody: () => ({ checks: Object.keys(fileChecks) }),
     onProgress: applyFileProgress,
+  });
+  const mp3Conversion = createBackgroundJob({
+    life,
+    slot: slots.mp3Conversion,
+    url: "/api/mp3-conversion",
+    buttonLabel: "In CBR 320 umwandeln",
+    progressLabel: "MP3-Umwandlung",
+    drawResult: drawMp3ConversionResult,
+    shouldShowLastResult: true,
+    confirmStart: () =>
+      showConfirmDialog({
+        title: "VBR-MP3 in CBR 320 umwandeln?",
+        message: "Playbacks und Einzähler mit wechselnder Bitrate bekommen eine neue Datei, die App lädt sie neu. Die Originale bleiben 14 Tage zum Zurücknehmen.",
+        confirmLabel: "Umwandeln",
+        isDangerous: false,
+      }),
+    onProgress: (progress) => {
+      mp3ConversionState.progress = progress;
+      drawMp3ConversionDetails();
+    },
+    onFinished: () => {
+      fileCheckJob.start({ checks: ["mp3_variable_bitrate"] });
+      loadUnusedFiles();
+      loadInto(slots.storage, life, "/api/storage", drawStorage);
+      loadOriginals();
+    },
   });
   const leftColumn = createElement(
     "div",
@@ -1724,6 +1778,104 @@ export function renderDatabase(container, { signal } = {}) {
     return createElement("p", { class: "muted", role: "status" }, `${phrases.join(", ")} · `, createTimeElement(progress.finished_at));
   }
 
+  function drawMp3ConversionResult(progress) {
+    const phrases = [`${formatPlural(progress.converted ?? 0, "Datei", "Dateien")} umgewandelt`];
+    if (progress.skipped) phrases.push(`${numberFormat.format(progress.skipped)} übersprungen`);
+    if (progress.failed) phrases.push(`${numberFormat.format(progress.failed)} bleiben VBR`);
+    if (progress.aborted) phrases.push(`abgebrochen: ${mp3ConversionAbortReasons[progress.aborted] ?? progress.aborted}`);
+    return createElement("p", { class: "muted", role: "status" }, `${phrases.join(", ")} · `, createTimeElement(progress.finished_at));
+  }
+
+  function drawMp3ConversionDetails() {
+    if (!life.isAlive) return;
+    const { progress, originals, originalsError, revertResult } = mp3ConversionState;
+    const failures = progress && !progress.running ? (progress.failures ?? []) : [];
+    fill(
+      slots.mp3ConversionDetails,
+      failures.length ? createMp3ConversionFailures(failures, progress.failed ?? failures.length) : null,
+      originalsError ? createErrorView(originalsError, loadOriginals) : null,
+      originals?.count ? createOriginalsLine(originals, Boolean(progress?.running)) : null,
+      revertResult?.error ? createErrorView(revertResult.error) : null,
+      revertResult && !revertResult.error
+        ? createElement("p", { class: "db-notice", role: "status" }, `${formatPlural(revertResult.count, "Datei", "Dateien")} zurückgenommen.`)
+        : null,
+    );
+  }
+
+  function createMp3ConversionFailures(failures, failedCount) {
+    const shownNote = failedCount > failures.length ? `, die ersten ${numberFormat.format(failures.length)}` : "";
+    return createElement(
+      "details",
+      { class: "db-conversion-failures" },
+      createElement("summary", {}, `${formatPlural(failedCount, "Datei bleibt", "Dateien bleiben")} VBR${shownNote}`),
+      createTable(
+        ["Song", "Datei", "Grund"],
+        failures.map((failure) =>
+          createElement(
+            "tr",
+            {},
+            createCell(failure.song_name ?? "–"),
+            createCell(`${tableNames[failure.table_name] ?? failure.table_name} ${failure.row_id}`),
+            createCell(mp3ConversionFailureReasons[failure.reason] ?? failure.reason, { className: "db-detail" }),
+          ),
+        ),
+      ),
+    );
+  }
+
+  function createOriginalsLine(originals, isRunning) {
+    const deletableFrom = parseDate(originals.deletable_from);
+    const deletionNote = deletableFrom ? `, gelöscht ab ${shortDateFormat.format(deletableFrom)}` : "";
+    return createElement(
+      "div",
+      { class: "db-subhead" },
+      createElement("span", { class: "muted" }, `Originale aufbewahrt: ${numberFormat.format(originals.count)} (${formatBytes(originals.bytes)})${deletionNote}`),
+      createElement(
+        "button",
+        { class: "button danger small", type: "button", disabled: isRunning || mp3ConversionState.isReverting, onclick: revertMp3Conversion },
+        mp3ConversionState.isReverting ? "Nimmt zurück …" : "Zurücknehmen",
+      ),
+    );
+  }
+
+  async function revertMp3Conversion() {
+    const isConfirmed = await showConfirmDialog({
+      title: "Umwandlung zurücknehmen?",
+      message: `${formatPlural(mp3ConversionState.originals?.count ?? 0, "Datei zeigt", "Dateien zeigen")} wieder auf ihr Original, die App lädt sie neu.`,
+      confirmLabel: "Zurücknehmen",
+      isDangerous: true,
+    });
+    if (!isConfirmed || !life.isAlive) return;
+    mp3ConversionState.isReverting = true;
+    mp3ConversionState.revertResult = null;
+    drawMp3ConversionDetails();
+    try {
+      const revertResult = await load("/api/mp3-conversion/revert", life, { method: "POST" });
+      if (!life.isAlive) return;
+      mp3ConversionState.revertResult = { count: revertResult?.reverted ?? 0 };
+      fileCheckJob.start({ checks: ["mp3_variable_bitrate"] });
+    } catch (error) {
+      if (!life.isAlive) return;
+      mp3ConversionState.revertResult = { error };
+    } finally {
+      mp3ConversionState.isReverting = false;
+    }
+    await loadOriginals();
+  }
+
+  async function loadOriginals() {
+    try {
+      const originals = await load("/api/mp3-conversion/originals", life);
+      if (!life.isAlive) return;
+      mp3ConversionState.originals = originals;
+      mp3ConversionState.originalsError = null;
+    } catch (error) {
+      if (!life.isAlive || isSessionExpired(error)) return;
+      mp3ConversionState.originalsError = error;
+    }
+    drawMp3ConversionDetails();
+  }
+
   function drawChecks() {
     if (!life.isAlive) return;
     const focusSnapshot = captureFocus();
@@ -1867,6 +2019,8 @@ export function renderDatabase(container, { signal } = {}) {
       checkedAt: shownResult?.finished_at ?? null,
       findings: shownResult ? shownResult.findings : null,
       note,
+      extraAction: name === "mp3_variable_bitrate" ? slots.mp3Conversion : null,
+      extraContent: name === "mp3_variable_bitrate" ? slots.mp3ConversionDetails : null,
       isBlocked: Boolean(progress?.running),
       runCheck: () => fileCheckJob.start({ checks: [name] }),
     };
@@ -1966,6 +2120,7 @@ export function renderDatabase(container, { signal } = {}) {
         ),
       ),
       rowState.note ? createElement("p", { class: "muted db-check-note" }, rowState.note) : null,
+      rowState.extraContent ?? null,
       isOpen ? createElement("div", { id: tableId, class: "db-check-findings" }, createFindingTable(model, shownFindings)) : null,
     );
   }
@@ -2077,6 +2232,7 @@ export function renderDatabase(container, { signal } = {}) {
 
   sha256Backfill.draw();
   fileCheckJob.draw();
+  mp3Conversion.draw();
   drawChecks();
   loadAll();
   return () => life.dispose();
@@ -2093,6 +2249,7 @@ function createBackgroundJob({
   onFinished = null,
   buildRequestBody = null,
   onProgress = null,
+  confirmStart = null,
 }) {
   const idleProgress = { running: false, total: 0, done: 0, failed: 0 };
   const jobState = { progress: null, pollTimer: null, isStarting: false, failureCount: 0, pollError: null };
@@ -2133,11 +2290,17 @@ function createBackgroundJob({
         ? null
         : createElement(
             "button",
-            { class: "button small", type: "button", disabled: isRunning, onclick: () => start() },
+            { class: "button small", type: "button", disabled: isRunning, onclick: confirmAndStart },
             isRunning ? "Läuft …" : buttonLabel,
           ),
     );
     if (wasFocused) slot.querySelector("button:not(:disabled)")?.focus();
+  }
+
+  /** Fragt mit [confirmStart] nach, falls gesetzt, und startet dann den Durchgang */
+  async function confirmAndStart() {
+    if (confirmStart && !(await confirmStart())) return;
+    if (life.isAlive) start();
   }
 
   function retryPolling() {

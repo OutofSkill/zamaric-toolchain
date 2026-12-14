@@ -40,6 +40,7 @@ async def load_song(client: AsyncClient, song_id: int) -> dict:
             await backfill_sha256(client, "playback", AUDIO_BUCKET, playback)
         for sheet_music in sheet_music_rows:
             await backfill_sha256(client, "sheet_music", SHEET_MUSIC_BUCKET, sheet_music)
+        source_sha256_by_path = await load_source_sha256_by_path(client, [row["path"] for row in [*count_ins, *playbacks]])
     except (PostgrestAPIError, httpx.HTTPError) as error:
         raise ApiError(502, "database_failed", str(error)) from None
 
@@ -50,12 +51,19 @@ async def load_song(client: AsyncClient, song_id: int) -> dict:
         "pending_release_at": pending_release_at,
         "publisher_name": songs[0]["publisher_name"],
         "publisher_url": songs[0]["publisher_url"],
-        "count_ins": [{"name": count_in["name"], "duration_ms": count_in["duration_ms"], "sha256": count_in["sha256"]} for count_in in count_ins],
+        "count_ins": [
+            {
+                "name": count_in["name"],
+                "duration_ms": count_in["duration_ms"],
+                "sha256": source_sha256_by_path.get(count_in["path"], count_in["sha256"]),
+            }
+            for count_in in count_ins
+        ],
         "playbacks": [
             {
                 "type": playback["type"],
                 "duration_ms": playback["duration_ms"],
-                "sha256": playback["sha256"],
+                "sha256": source_sha256_by_path.get(playback["path"], playback["sha256"]),
                 "instrument_mode": playback["instrument_mode"],
                 "instrument_ids": [display_playback["instrument_id"] for display_playback in display_playbacks if display_playback["playback_id"] == playback["id"]],
                 "letters": [
@@ -92,3 +100,16 @@ async def load_pending_release_at(client: AsyncClient, song_id: int) -> str | No
         if rows:
             return rows[0]["release_at"]
     return None
+
+
+async def load_source_sha256_by_path(client: AsyncClient, paths: list[str]) -> dict[str, str]:
+    if not paths:
+        return {}
+    conversions = await select_all(
+        client,
+        "audio_conversion",
+        "converted_path, source_sha256",
+        ["id"],
+        lambda query: query.in_("converted_path", paths).is_("reverted_at", "null"),
+    )
+    return {conversion["converted_path"]: conversion["source_sha256"] for conversion in conversions}

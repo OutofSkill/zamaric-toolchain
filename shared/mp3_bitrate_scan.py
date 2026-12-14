@@ -28,9 +28,19 @@ SIDE_INFORMATION_BYTES = {  # Länge der Side-Info je (MPEG-1, Mono), danach ste
     (False, True): 9,
 }
 XING_TAGS = (b"Xing", b"Info")  # Kennungen eines Xing-Kopfs (VBR) bzw. Info-Kopfs (CBR)
+XING_FIELD_BYTES = ((0x01, 4), (0x02, 4), (0x04, 100), (0x08, 4))  # Flag und Länge der optionalen Xing-Felder: Frames, Bytes, TOC, Qualität
+LAME_IDENTIFIER_BYTES = 9  # Länge der Encoder-Kennung am Anfang des LAME-Tags
+LAME_DELAY_OFFSET = 21  # Abstand von Delay und Padding (zusammen 3 Bytes) zum Anfang des LAME-Tags
 VBRI_TAG = b"VBRI"  # Kennung eines VBRI-Kopfs (Fraunhofer)
 VBRI_OFFSET = 36  # Abstand der VBRI-Kennung vom Frame-Anfang
 MAXIMUM_SYNC_SEARCH_BYTES = 64 * 1024  # Suchbereich für den ersten Frame hinter den Tags
+
+
+@dataclass(frozen=True)
+class LameTag:
+    identifier: str  # Encoder-Kennung aus bis zu 9 Zeichen, z. B. LAME3.100 oder Lavf61.7
+    delay: int  # Encoder-Delay vorn in Samples
+    padding: int  # Padding hinten in Samples
 
 
 @dataclass(frozen=True)
@@ -39,6 +49,9 @@ class Mp3BitrateScan:
     bitrates: frozenset[int]  # Vorkommende Bitraten der Musik-Frames in kbit/s
     average_kilobits_per_second: int  # Mittlere Bitrate über alle Musik-Frames
     has_bitrate_header: bool  # Ob vorn ein Xing-, Info- oder VBRI-Kopf steht
+    sample_rate: int  # Abtastrate des Streams in Hz
+    is_mono: bool  # Ob der Stream nur einen Kanal hat
+    lame_tag: LameTag | None  # LAME-Tag im Xing- oder Info-Kopf, None ohne
 
     @property
     def is_variable_bitrate(self) -> bool:
@@ -64,7 +77,9 @@ def scan_mp3_bitrates(file: BinaryIO) -> Mp3BitrateScan:
     position = find_first_frame(mp3_bytes, skip_id3v2_tags(mp3_bytes))
     first_header = read_frame_header(mp3_bytes, position)
     has_bitrate_header = is_bitrate_header_frame(mp3_bytes, position, first_header)
+    lame_tag = None
     if has_bitrate_header:
+        lame_tag = read_lame_tag(mp3_bytes, position, first_header)
         position += first_header.frame_bytes
     frame_counts_by_bitrate: dict[int, int] = {}
     while position < len(mp3_bytes):
@@ -88,6 +103,9 @@ def scan_mp3_bitrates(file: BinaryIO) -> Mp3BitrateScan:
         bitrates=frozenset(frame_counts_by_bitrate),
         average_kilobits_per_second=round(total_kilobits / frame_count),
         has_bitrate_header=has_bitrate_header,
+        sample_rate=first_header.sample_rate,
+        is_mono=first_header.is_mono,
+        lame_tag=lame_tag,
     )
 
 
@@ -155,5 +173,28 @@ def belongs_to_stream(header: Mp3FrameHeader, stream_header: Mp3FrameHeader) -> 
 
 def is_bitrate_header_frame(mp3_bytes: bytes, position: int, header: Mp3FrameHeader) -> bool:
     """Prüft, ob der Frame an [position] ein Xing-, Info- oder VBRI-Kopf ohne Musik ist"""
-    xing_position = position + FRAME_HEADER_BYTES + SIDE_INFORMATION_BYTES[(header.version == MPEG1_VERSION, header.is_mono)]
+    xing_position = compute_xing_position(position, header)
     return mp3_bytes[xing_position : xing_position + 4] in XING_TAGS or mp3_bytes[position + VBRI_OFFSET : position + VBRI_OFFSET + 4] == VBRI_TAG
+
+
+def compute_xing_position(position: int, header: Mp3FrameHeader) -> int:
+    """Gibt die Position der Xing-Kennung im Frame an [position] zurück"""
+    return position + FRAME_HEADER_BYTES + SIDE_INFORMATION_BYTES[(header.version == MPEG1_VERSION, header.is_mono)]
+
+
+def read_lame_tag(mp3_bytes: bytes, position: int, header: Mp3FrameHeader) -> LameTag | None:
+    xing_position = compute_xing_position(position, header)
+    if mp3_bytes[xing_position : xing_position + 4] not in XING_TAGS:
+        return None
+    flags = int.from_bytes(mp3_bytes[xing_position + 4 : xing_position + 8], "big")
+    lame_position = xing_position + 8
+    for flag, field_bytes in XING_FIELD_BYTES:
+        if flags & flag:
+            lame_position += field_bytes
+    if lame_position + LAME_DELAY_OFFSET + 3 > min(position + header.frame_bytes, len(mp3_bytes)):
+        return None
+    identifier_bytes = mp3_bytes[lame_position : lame_position + LAME_IDENTIFIER_BYTES].rstrip(b"\x00")
+    if not identifier_bytes or any(byte < 0x20 or byte > 0x7E for byte in identifier_bytes):
+        return None
+    delay_and_padding = int.from_bytes(mp3_bytes[lame_position + LAME_DELAY_OFFSET : lame_position + LAME_DELAY_OFFSET + 3], "big")
+    return LameTag(identifier=identifier_bytes.decode("ascii"), delay=delay_and_padding >> 12, padding=delay_and_padding & 0xFFF)

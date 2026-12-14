@@ -7,9 +7,13 @@ Schritte entsprechen dem Ablauf in der README (Upload-Tool → POST /api/upload)
 """
 
 # Standardbibliothek
+import asyncio
 import hashlib
 import logging
 import os
+from pathlib import Path
+import shutil
+import tempfile
 import uuid
 
 # Pakete
@@ -24,6 +28,7 @@ from supabase import PostgrestAPIError
 from errors import ApiError
 from file_content import PDF_END_WINDOW_BYTES, PDF_START, InvalidFileContent, has_pdf_end, is_pdf_start, read_mp3_duration_milliseconds
 from manifest import UpdateManifest, UploadManifest
+from mp3_conversion import ConvertedMp3, Mp3ConversionFailed, convert_to_constant_bitrate
 from sessions import Session, get_fresh_client
 from storage import AUDIO_BUCKET, SHEET_MUSIC_BUCKET, upload_file
 
@@ -42,6 +47,8 @@ STATUS_BY_DATABASE_ERROR = {  # HTTP-Status je Fehler von import_song und update
 }
 
 PATH_LIST_ADAPTER = TypeAdapter(list[str])  # Prüfer für das Textfeld paths
+SOURCE_FILE_NAME = "source.mp3"  # Name der hochgeladenen MP3 im Arbeitsordner der Umwandlung
+MAXIMUM_SPOOLED_FILE_BYTES = 1024 * 1024  # Größe, ab der die umgewandelte MP3 wie bei Starlette auf die Platte wandert
 
 
 # Neuer Song
@@ -55,6 +62,7 @@ async def upload_song(request: Request, session: Session) -> None:
 async def import_files(session: Session, manifest: UploadManifest, files_by_path: dict[str, UploadFile]) -> None:
     duration_by_path = measure_files(manifest, files_by_path)
     sha256_by_path = {path: compute_sha256(file) for path, file in files_by_path.items()}
+    source_sha256_by_path = await convert_variable_bitrate_files(manifest, files_by_path, duration_by_path, sha256_by_path)
     stored_name_by_path = await store_files(session, manifest, files_by_path, sha256_by_path)
 
     # Schritt 7: alle Zeilen in einer Transaktion eintragen
@@ -68,6 +76,7 @@ async def import_files(session: Session, manifest: UploadManifest, files_by_path
     }
     song_id = await call_database(session, "import_song", payload)
     logger.info("Song %r hochgeladen (ID %s, %d Dateien)", manifest.song_name, song_id, len(stored_name_by_path))
+    await record_audio_conversions(session, stored_name_by_path, source_sha256_by_path)
 
 
 # Änderung
@@ -81,6 +90,7 @@ async def update_song(request: Request, session: Session) -> str:
 async def update_files(session: Session, manifest: UpdateManifest, files_by_path: dict[str, UploadFile]) -> str:
     duration_by_path = measure_files(manifest, files_by_path)
     sha256_by_path = {path: compute_sha256(file) for path, file in files_by_path.items()}
+    source_sha256_by_path = await convert_variable_bitrate_files(manifest, files_by_path, duration_by_path, sha256_by_path)
     stored_name_by_path = await store_files(session, manifest, files_by_path, sha256_by_path)
 
     payload = {
@@ -92,6 +102,7 @@ async def update_files(session: Session, manifest: UpdateManifest, files_by_path
     }
     release_at = await call_database(session, "update_song", payload)
     logger.info("Song ID %s geändert (%d Dateien, sichtbar ab %s)", manifest.song_id, len(stored_name_by_path), release_at)
+    await record_audio_conversions(session, stored_name_by_path, source_sha256_by_path)
     return release_at
 
 
@@ -205,6 +216,67 @@ def compute_sha256(file: UploadFile) -> str:
     return hasher.hexdigest()
 
 
+async def convert_variable_bitrate_files(
+    manifest: UploadManifest | UpdateManifest,
+    files_by_path: dict[str, UploadFile],
+    duration_by_path: dict[str, int],
+    sha256_by_path: dict[str, str],
+) -> dict[str, str]:
+    latest_rehearsal_mark_milliseconds_by_path: dict[str, int | None] = {count_in.path: None for count_in in manifest.count_ins}
+    for playback in manifest.playbacks:
+        if playback.path is not None:
+            latest_rehearsal_mark_milliseconds_by_path[playback.path] = max(
+                (rehearsal_mark.position_ms for rehearsal_mark in playback.letters), default=None
+            )
+    source_sha256_by_path = {}
+    for path, latest_rehearsal_mark_milliseconds in latest_rehearsal_mark_milliseconds_by_path.items():
+        try:
+            converted = await asyncio.to_thread(
+                convert_uploaded_file, files_by_path[path], duration_by_path[path], latest_rehearsal_mark_milliseconds
+            )
+        except Exception as error:
+            reason = f"{error.reason}: {error.detail}" if isinstance(error, Mp3ConversionFailed) else type(error).__name__
+            logger.warning("MP3 nicht umgewandelt, Original bleibt: %r (%s)", path, reason)
+            continue
+        if converted is None:
+            continue
+        logger.info("MP3 umgewandelt: %r, %s, Δ %+d ms", path, converted.gapless_case, converted.duration_milliseconds - duration_by_path[path])
+        source_sha256_by_path[path] = sha256_by_path[path]
+        sha256_by_path[path] = converted.sha256
+        duration_by_path[path] = converted.duration_milliseconds
+    return source_sha256_by_path
+
+
+def convert_uploaded_file(file: UploadFile, duration_milliseconds: int, latest_rehearsal_mark_milliseconds: int | None) -> ConvertedMp3 | None:
+    with tempfile.TemporaryDirectory(prefix="mp3-conversion-", ignore_cleanup_errors=True) as folder_name:
+        folder = Path(folder_name)
+        source_path = folder / SOURCE_FILE_NAME
+        try:
+            with source_path.open("wb") as source_file:
+                shutil.copyfileobj(file.file, source_file)
+        finally:
+            file.file.seek(0)
+        converted = convert_to_constant_bitrate(source_path, folder, duration_milliseconds, latest_rehearsal_mark_milliseconds)
+        if converted is not None:
+            replace_file_content(file, converted.path)
+        return converted
+
+
+def replace_file_content(file: UploadFile, content_path: Path) -> None:
+    replacement = tempfile.SpooledTemporaryFile(max_size=MAXIMUM_SPOOLED_FILE_BYTES)
+    try:
+        with content_path.open("rb") as content_file:
+            shutil.copyfileobj(content_file, replacement)
+    except BaseException:
+        replacement.close()
+        raise
+    replaced_file = file.file
+    file.file = replacement
+    file.size = replacement.tell()
+    replacement.seek(0)
+    replaced_file.close()
+
+
 async def store_files(
     session: Session,
     manifest: UploadManifest | UpdateManifest,
@@ -296,3 +368,17 @@ async def call_database(session: Session, function_name: str, payload: dict):
     except httpx.HTTPError as error:
         raise ApiError(502, "database_failed", str(error)) from None
     return response.data
+
+
+async def record_audio_conversions(session: Session, stored_name_by_path: dict[str, str], source_sha256_by_path: dict[str, str]) -> None:
+    if not source_sha256_by_path:
+        return
+    conversions = [{"path": stored_name_by_path[path], "source_sha256": source_sha256} for path, source_sha256 in source_sha256_by_path.items()]
+    try:
+        client = await get_fresh_client(session)
+        recorded_count = (await client.rpc("record_audio_conversions", {"conversions": conversions}).execute()).data
+    except Exception as error:
+        logger.warning("Umwandlungen nicht eingetragen (%s)", type(error).__name__)
+        return
+    if recorded_count != len(conversions):
+        logger.warning("Umwandlungen nur teilweise eingetragen: %s von %d", recorded_count, len(conversions))

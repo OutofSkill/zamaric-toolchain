@@ -983,6 +983,31 @@
   font-size: 0.85rem;
 }
 
+.db-conversion {
+  display: grid;
+  gap: 8px;
+  padding: 0 12px 8px;
+  font-size: 0.85rem;
+}
+
+.db-conversion:empty {
+  display: none;
+}
+
+.db-conversion .db-notice {
+  margin: 0;
+}
+
+.db-conversion-failures > summary {
+  width: fit-content;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.db-conversion-failures[open] > summary {
+  margin-bottom: 8px;
+}
+
 .db-check-findings > .view-table-scroll {
   margin: 0;
   padding: 0 12px 10px;
