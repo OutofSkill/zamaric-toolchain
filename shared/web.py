@@ -5,6 +5,7 @@ bzw. Entwicklerseite.
 """
 
 # Standardbibliothek
+from collections.abc import Awaitable, Callable
 import logging
 
 # Pakete
@@ -36,7 +37,7 @@ def require_own_origin(request: Request) -> None:
         raise ApiError(403, "forbidden", f"fremder Origin {origin!r}")
 
 
-def create_app(lifespan=None) -> FastAPI:
+def create_app(lifespan=None, on_login: Callable[[], Awaitable[None]] | None = None) -> FastAPI:
     # Ohne /docs und /openapi.json: Der Browser soll nichts über den Aufbau erfahren.
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 
@@ -82,6 +83,11 @@ def create_app(lifespan=None) -> FastAPI:
             secure=settings.needs_secure_cookie,
             path="/",
         )
+        if on_login is not None:
+            try:
+                await on_login()
+            except Exception as error:
+                logger.error("Nach dem Login fehlgeschlagen (%s)", type(error).__name__, exc_info=error)
 
     @app.post("/api/logout", status_code=204, dependencies=[Depends(require_own_origin)])
     async def post_logout(response: Response, session: Session = Depends(require_session_and_extend)) -> None:

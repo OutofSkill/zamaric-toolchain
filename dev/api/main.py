@@ -38,7 +38,7 @@ async def lifespan(app):
         await monitor.stop()
 
 
-app = create_app(lifespan=lifespan)  # FastAPI-App mit Fehlerbehandlung und Login aus shared/web.py, Einstieg für uvicorn
+app = create_app(lifespan=lifespan, on_login=monitor.save_samples)  # FastAPI-App mit Fehlerbehandlung und Login aus shared/web.py, Einstieg für uvicorn
 app.include_router(board.router)
 app.include_router(database.router)
 app.include_router(file_checks.router)

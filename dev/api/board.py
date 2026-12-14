@@ -96,6 +96,15 @@ SCHEMA_STEPS = [  # SQL je Schema-Stand
         finished_at text not null
     );
     """,
+    """
+    create table if not exists latency_sample (
+        target text not null check (length(target) between 1 and 32),
+        measured_at text not null,
+        milliseconds integer check (milliseconds is null or milliseconds >= 0),
+        is_reachable integer not null check (is_reachable in (0, 1)),
+        primary key (target, measured_at)
+    ) without rowid;
+    """,
 ]
 SCHEMA_VERSION = len(SCHEMA_STEPS)  # Schema-Stand, den dieser Code kennt
 

@@ -25,4 +25,4 @@ USER app
 
 # Genau ein Worker: Die Sessions und der Verlauf der Antwortzeiten liegen im
 # Speicher dieses einen Prozesses, und der Lock für das Board gilt nur darin.
-CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1", "--no-server-header"]
+CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1", "--no-server-header", "--timeout-graceful-shutdown", "5"]
