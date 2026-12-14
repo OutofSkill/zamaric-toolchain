@@ -49,6 +49,8 @@ STATUS_BY_DATABASE_ERROR = {  # HTTP-Status je Fehler von import_song und update
 PATH_LIST_ADAPTER = TypeAdapter(list[str])  # Prüfer für das Textfeld paths
 SOURCE_FILE_NAME = "source.mp3"  # Name der hochgeladenen MP3 im Arbeitsordner der Umwandlung
 MAXIMUM_SPOOLED_FILE_BYTES = 1024 * 1024  # Größe, ab der die umgewandelte MP3 wie bei Starlette auf die Platte wandert
+RECORD_ATTEMPT_COUNT = 2  # Anzahl der Versuche, die Umwandlungen in audio_conversion einzutragen
+RECORD_RETRY_DELAY_SECONDS = 2  # Wartezeit vor dem nächsten Eintragsversuch, damit kurze Aussetzer vorbei sind
 
 
 # Neuer Song
@@ -374,11 +376,25 @@ async def record_audio_conversions(session: Session, stored_name_by_path: dict[s
     if not source_sha256_by_path:
         return
     conversions = [{"path": stored_name_by_path[path], "source_sha256": source_sha256} for path, source_sha256 in source_sha256_by_path.items()]
-    try:
-        client = await get_fresh_client(session)
-        recorded_count = (await client.rpc("record_audio_conversions", {"conversions": conversions}).execute()).data
-    except Exception as error:
-        logger.warning("Umwandlungen nicht eingetragen (%s)", type(error).__name__)
+    for attempt in range(1, RECORD_ATTEMPT_COUNT + 1):
+        if attempt > 1:
+            await asyncio.sleep(RECORD_RETRY_DELAY_SECONDS)
+        try:
+            client = await get_fresh_client(session)
+            recorded_count = (await client.rpc("record_audio_conversions", {"conversions": conversions}).execute()).data
+        except Exception as error:
+            logger.warning("Umwandlungen nicht eingetragen, Versuch %d von %d (%s)", attempt, RECORD_ATTEMPT_COUNT, describe_database_error(error))
+            continue
+        if recorded_count != len(conversions):
+            logger.warning("Umwandlungen nur teilweise eingetragen: %s von %d, Versuch %d", recorded_count, len(conversions), attempt)
         return
-    if recorded_count != len(conversions):
-        logger.warning("Umwandlungen nur teilweise eingetragen: %s von %d", recorded_count, len(conversions))
+
+
+def describe_database_error(error: Exception) -> str:
+    if isinstance(error, PostgrestAPIError):
+        return f"{error.code} {error.message}: {error.details}"
+    if isinstance(error, httpx.HTTPError):
+        return f"{type(error).__name__}: {error}"
+    if isinstance(error, ApiError):
+        return f"{error.code}: {error.detail}"
+    return type(error).__name__

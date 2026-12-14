@@ -1,5 +1,6 @@
 # Standardbibliothek
 from array import array
+from dataclasses import replace
 import hashlib
 import json
 import math
@@ -23,6 +24,7 @@ from mp3_conversion import (
     ItunesGapless,
     LoudestWindows,
     Mp3ConversionFailed,
+    adjust_itunes_gapless,
     build_decode_arguments,
     build_ffmpeg_arguments,
     check_offset,
@@ -39,8 +41,8 @@ SAMPLES_PER_FRAME = 1152  # Samples je MPEG-1-Layer-III-Frame
 BITRATE_INDEXES = {128: 9, 192: 11, 256: 13, 320: 14}  # Bitraten-Index je kbit/s, MPEG-1 Layer III
 RAW_TIMELINE_OFFSET = 1105  # Roh-Samples vor dem ersten Musik-Sample einer LAME-Datei
 LAME_DELAY = 576  # Encoder-Delay von LAME
-ITUNES_PRIMING = 2112  # Priming, bei dem der abgeschnittene Anfang ganz vor der Musik liegt
-SHORT_ITUNES_PRIMING = 528  # Priming wie in iTunes-MP3, die Musik beginnt 48 Samples vor dem Schnitt
+ITUNES_PRIMING = 2112  # Priming über dem LAME-Delay, die Zeitachse bleibt unverschoben
+SHORT_ITUNES_PRIMING = 528  # Priming wie in Apple-MP3, 48 Samples unter dem LAME-Delay
 MUSIC_SAMPLE_COUNT = 20_000  # Hörbare Samples der Testdateien
 SOURCE_FRAME_COUNT = 20  # Musik-Frames der Testdateien
 LONG_SOURCE_FRAME_COUNT = 40  # Musik-Frames der Testdatei mit fünf Vergleichsfenstern
@@ -96,7 +98,29 @@ class PlanConversionTest(unittest.TestCase):
         self.assertFalse(plan.should_write_xing)
         self.assertEqual(plan.first_audible_sample, ITUNES_PRIMING + 529)
         self.assertEqual(plan.end_sample, ITUNES_PRIMING + 529 + 20_000)
+        self.assertEqual(plan.timeline_shift_samples, 0)
+        self.assertEqual(plan.encoder_start_sample, RAW_TIMELINE_OFFSET)
         self.assertEqual(plan.itunes_gapless, itunes_gapless)
+
+    def test_short_itunes_priming_shifts_the_timeline_to_the_lame_delay(self):
+        plan = plan_conversion(build_scan(lame_tag=LameTag("Apple v12", 0, 0)), ItunesGapless(SHORT_ITUNES_PRIMING, 2512, 20_000))
+        self.assertEqual(plan.gapless_case, "itunes")
+        self.assertEqual(plan.timeline_shift_samples, 48)
+        self.assertEqual(plan.first_audible_sample, SHORT_ITUNES_PRIMING + 529)
+        self.assertEqual(plan.encoder_start_sample, plan.first_audible_sample)
+        self.assertEqual(plan.end_sample, SHORT_ITUNES_PRIMING + 529 + 20_000)
+
+    def test_short_itunes_priming_is_written_as_lame_delay_with_padding_from_the_output(self):
+        plan = plan_conversion(build_scan(), ItunesGapless(SHORT_ITUNES_PRIMING, 2512, 20_000))
+        output_scan = replace(build_scan(), frame_count=SOURCE_FRAME_COUNT + 1)
+        expected_padding = (SOURCE_FRAME_COUNT + 1) * SAMPLES_PER_FRAME - LAME_DELAY - 20_000
+        self.assertEqual(adjust_itunes_gapless(plan.itunes_gapless, plan, output_scan), ItunesGapless(LAME_DELAY, expected_padding, 20_000))
+
+    def test_itunes_priming_from_576_keeps_the_timeline(self):
+        for priming, timeline_shift_samples in ((575, 1), (576, 0), (577, 0)):
+            with self.subTest(priming=priming):
+                plan = plan_conversion(build_scan(), ItunesGapless(priming, 1000, 20_000))
+                self.assertEqual(plan.timeline_shift_samples, timeline_shift_samples)
 
     def test_itunes_gapless_beyond_the_frames_is_unsupported(self):
         with self.assertRaises(Mp3ConversionFailed) as context:
@@ -318,19 +342,35 @@ class ConvertToConstantBitrateTest(unittest.TestCase):
         self.assertTrue(output_scan.is_mono)
         self.assertEqual(read_itunes_gapless(converted.path), ItunesGapless(ITUNES_PRIMING, expected_padding, MUSIC_SAMPLE_COUNT))
 
-    def test_itunes_source_with_music_before_the_cut_fails(self):
-        """Prüft, dass Musik vor dem Schnitt bei 1105 Samples (Priming 528) die Umwandlung verhindert"""
-        source_path, _ = self.write_itunes_source(SHORT_ITUNES_PRIMING)
-        self.assert_fails("leading_audio_cut", source_path)
+    def test_inconsistent_itunes_padding_is_recomputed_from_the_output(self):
+        source_path, source_padding = self.write_itunes_source(ITUNES_PRIMING, padding_error=SAMPLES_PER_FRAME)
+        converted = self.convert(source_path)
+        output_scan = scan_path(converted.path)
+        expected_padding = output_scan.frame_count * SAMPLES_PER_FRAME - ITUNES_PRIMING - MUSIC_SAMPLE_COUNT
+        self.assertNotEqual(source_padding + SAMPLES_PER_FRAME * (output_scan.frame_count - SOURCE_FRAME_COUNT), expected_padding)
+        self.assertEqual(read_itunes_gapless(converted.path), ItunesGapless(ITUNES_PRIMING, expected_padding, MUSIC_SAMPLE_COUNT))
 
-    def test_click_just_before_the_first_audible_sample_is_ignored(self):
+    def test_itunes_source_with_short_priming_moves_to_the_lame_delay(self):
+        source_path, _ = self.write_itunes_source(SHORT_ITUNES_PRIMING)
+        converted = self.convert(source_path)
+        output_scan = scan_path(converted.path)
+        expected_padding = output_scan.frame_count * SAMPLES_PER_FRAME - LAME_DELAY - MUSIC_SAMPLE_COUNT
+        self.assertEqual(converted.gapless_case, "itunes")
+        self.assertEqual(converted.signal_to_distortion_decibels, math.inf)
+        self.assertFalse(output_scan.has_bitrate_header)
+        self.assertEqual(read_itunes_gapless(converted.path), ItunesGapless(LAME_DELAY, expected_padding, MUSIC_SAMPLE_COUNT))
+
+    def test_short_itunes_priming_encodes_from_the_first_audible_sample(self):
         source_path, _ = self.write_itunes_source(SHORT_ITUNES_PRIMING, first_music_sample=RAW_TIMELINE_OFFSET)
         self.set_raw_sample(source_path, SHORT_ITUNES_PRIMING + 528, 0.9)
-        self.assertEqual(self.convert(source_path).gapless_case, "itunes")
-
-    def test_quiet_sound_at_the_first_audible_sample_is_cut(self):
-        source_path, _ = self.write_itunes_source(SHORT_ITUNES_PRIMING, first_music_sample=RAW_TIMELINE_OFFSET)
         self.set_raw_sample(source_path, SHORT_ITUNES_PRIMING + 529, QUIET_SAMPLE)
+        converted = self.convert(source_path)
+        output_raw_samples = array("f", Path(f"{converted.path}.raw").read_bytes())
+        self.assertAlmostEqual(output_raw_samples[RAW_TIMELINE_OFFSET], QUIET_SAMPLE)
+
+    def test_quiet_sound_just_before_the_cut_fails_without_gapless_info(self):
+        source_path = self.write_none_source(is_mono=True)
+        self.set_raw_sample(source_path, RAW_TIMELINE_OFFSET - 1, QUIET_SAMPLE)
         self.assert_fails("leading_audio_cut", source_path)
 
     def test_source_without_gapless_info_loses_the_flush_frame(self):
@@ -429,7 +469,7 @@ class ConvertToConstantBitrateTest(unittest.TestCase):
 
     def test_missing_encoder_identifier_fails(self):
         """Prüft, dass ein LAME-Tag ohne die Kennung LAME3.100 auffällt"""
-        self.configure_fake(ignores_encoder_metadata=True)
+        self.configure_fake(should_ignore_encoder_metadata=True)
         self.assert_fails("output_mismatch", self.write_lame_source(is_mono=True))
 
     def test_wrong_lame_padding_fails(self):
@@ -486,8 +526,8 @@ class ConvertToConstantBitrateTest(unittest.TestCase):
         header_frame = build_xing_frame(is_mono=is_mono, lame_tag=lame_tag)
         return self.write_source(header_frame, is_mono=is_mono, first_sample=RAW_TIMELINE_OFFSET, sample_count=MUSIC_SAMPLE_COUNT, id3_tag=id3_tag)
 
-    def write_itunes_source(self, priming: int, *, first_music_sample: int | None = None) -> tuple[Path, int]:
-        source_padding = SOURCE_FRAME_COUNT * SAMPLES_PER_FRAME - priming - MUSIC_SAMPLE_COUNT
+    def write_itunes_source(self, priming: int, *, first_music_sample: int | None = None, padding_error: int = 0) -> tuple[Path, int]:
+        source_padding = SOURCE_FRAME_COUNT * SAMPLES_PER_FRAME - priming - MUSIC_SAMPLE_COUNT + padding_error
         itunes_text = f" 00000000 {priming:08X} {source_padding:08X} {MUSIC_SAMPLE_COUNT:016X} 00000000 00000000"
         music_end = priming + 529 + MUSIC_SAMPLE_COUNT
         first_sample = priming + 529 if first_music_sample is None else first_music_sample

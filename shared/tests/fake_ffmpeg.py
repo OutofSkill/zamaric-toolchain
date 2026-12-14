@@ -108,7 +108,7 @@ def encode(settings: dict, arguments: list[str]) -> None:
     frames = b"".join(header + number.to_bytes(FRAME_NUMBER_BYTES, "big").ljust(frame_bytes - len(header), b"\x00") for number in range(frame_count))
     if read_argument(arguments, "-write_xing") == "1":
         identifier = "Lavc61.19"
-        if "-metadata:s:a:0" in arguments and not settings.get("ignores_encoder_metadata"):
+        if "-metadata:s:a:0" in arguments and not settings.get("should_ignore_encoder_metadata"):
             identifier = read_argument(arguments, "-metadata:s:a:0").removeprefix("encoder=")
         padding = frame_count * SAMPLES_PER_FRAME - LAME_DELAY - sample_count + settings.get("padding_error", 0)
         side_information = bytes(17 if channel_count == 1 else 32)

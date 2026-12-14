@@ -143,6 +143,90 @@ class ConvertUploadedFileTest(unittest.TestCase):
         return ConvertedMp3(converted_path, sha256, CONVERTED_DURATION_MILLISECONDS, "lame", 30.0)
 
 
+class RecordAudioConversionsTest(unittest.IsolatedAsyncioTestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.upload_module = import_with_stub_modules(  # upload.py mit Ersatz für Supabase, R2 und Sessions
+            "upload", UPLOAD_API_FOLDER, build_stub_modules()
+        )
+
+    def setUp(self):
+        self.client = mock.MagicMock()  # Supabase-Client, dessen RPC-Ergebnisse der Test vorgibt
+        self.enterContext(mock.patch.object(self.upload_module, "get_fresh_client", mock.AsyncMock(return_value=self.client)))
+        self.logger = self.enterContext(mock.patch.object(self.upload_module, "logger"))  # Ersatz-Logger, dessen Warnungen der Test liest
+        self.asyncio_sleep = mock.AsyncMock()  # Ersatz für asyncio.sleep, damit die Pause vor dem zweiten Versuch nicht wirklich wartet
+        self.enterContext(mock.patch.object(self.upload_module, "asyncio", types.SimpleNamespace(sleep=self.asyncio_sleep)))
+
+    async def test_failed_recording_is_retried_once(self):
+        self.client.rpc.return_value.execute = mock.AsyncMock(
+            side_effect=[StubPostgrestApiError("57014", "canceling statement due to statement timeout"), types.SimpleNamespace(data=1)]
+        )
+        await self.record_one_conversion()
+        self.assertEqual(self.client.rpc.call_count, 2)
+        self.asyncio_sleep.assert_awaited_once_with(self.upload_module.RECORD_RETRY_DELAY_SECONDS)
+        conversions = [{"path": "stored.mp3", "source_sha256": SOURCE_SHA256}]
+        self.assertEqual(self.client.rpc.call_args.args, ("record_audio_conversions", {"conversions": conversions}))
+        self.assertEqual(
+            self.read_warnings(),
+            ["Umwandlungen nicht eingetragen, Versuch 1 von 2 (57014 canceling statement due to statement timeout: None)"],
+        )
+
+    async def test_two_failed_recordings_log_their_causes_without_raising(self):
+        self.client.rpc.return_value.execute = mock.AsyncMock(
+            side_effect=[StubPostgrestApiError("42501", "permission denied for table audio_conversion"), StubHttpError("timed out")]
+        )
+        await self.record_one_conversion()
+        self.assertEqual(self.client.rpc.call_count, 2)
+        self.asyncio_sleep.assert_awaited_once_with(self.upload_module.RECORD_RETRY_DELAY_SECONDS)
+        self.assertEqual(
+            self.read_warnings(),
+            [
+                "Umwandlungen nicht eingetragen, Versuch 1 von 2 (42501 permission denied for table audio_conversion: None)",
+                "Umwandlungen nicht eingetragen, Versuch 2 von 2 (StubHttpError: timed out)",
+            ],
+        )
+
+    async def test_successful_first_recording_neither_waits_nor_warns(self):
+        self.client.rpc.return_value.execute = mock.AsyncMock(return_value=types.SimpleNamespace(data=1))
+        await self.record_one_conversion()
+        self.assertEqual(self.client.rpc.call_count, 1)
+        self.asyncio_sleep.assert_not_awaited()
+        self.assertEqual(self.read_warnings(), [])
+
+    async def test_partial_recording_names_the_attempt(self):
+        self.client.rpc.return_value.execute = mock.AsyncMock(
+            side_effect=[StubHttpError("read timed out"), types.SimpleNamespace(data=0)]
+        )
+        await self.record_one_conversion()
+        self.assertEqual(
+            self.read_warnings(),
+            [
+                "Umwandlungen nicht eingetragen, Versuch 1 von 2 (StubHttpError: read timed out)",
+                "Umwandlungen nur teilweise eingetragen: 0 von 1, Versuch 2",
+            ],
+        )
+
+    async def record_one_conversion(self) -> None:
+        """Trägt eine umgewandelte Datei mit der Prüfsumme ihres Originals ein"""
+        await self.upload_module.record_audio_conversions(object(), {"playback.mp3": "stored.mp3"}, {"playback.mp3": SOURCE_SHA256})
+
+    def read_warnings(self) -> list[str]:
+        """Gibt die Warnungen des Ersatz-Loggers als fertigen Text zurück"""
+        return [call.args[0] % call.args[1:] for call in self.logger.warning.call_args_list]
+
+
+class StubHttpError(Exception):
+    pass
+
+
+class StubPostgrestApiError(Exception):
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code  # SQLSTATE von PostgREST
+        self.message = message  # Fehlermeldung von PostgREST
+        self.details = None  # Zusatzangaben von PostgREST, bei diesen Fehlern wie in echt leer
+
+
 def import_with_stub_modules(module_name: str, folder: Path, stub_modules: dict[str, types.ModuleType]) -> types.ModuleType:
     replaced_modules = {name: sys.modules.pop(name, None) for name in [module_name, *stub_modules]}
     sys.modules.update(stub_modules)
@@ -158,10 +242,10 @@ def import_with_stub_modules(module_name: str, folder: Path, stub_modules: dict[
 
 def build_stub_modules() -> dict[str, types.ModuleType]:
     return {
-        "httpx": build_module("httpx", HTTPError=type("HTTPError", (Exception,), {})),
+        "httpx": build_module("httpx", HTTPError=StubHttpError),
         "sessions": build_module("sessions", Session=object, get_fresh_client=None),
         "storage": build_module("storage", AUDIO_BUCKET="audio", SHEET_MUSIC_BUCKET="sheet_music", upload_file=None),
-        "supabase": build_module("supabase", PostgrestAPIError=type("PostgrestAPIError", (Exception,), {})),
+        "supabase": build_module("supabase", PostgrestAPIError=StubPostgrestApiError),
     }
 
 

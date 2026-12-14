@@ -76,10 +76,16 @@ class ConversionPlan:
     should_write_xing: bool  # Ob ffmpeg einen Info-Kopf mit LAME-Tag schreibt
     first_audible_sample: int  # Erstes Roh-Sample, das ein Player vom Original spielt
     end_sample: int | None  # Erstes nicht mehr übernommenes Roh-Sample des Originals, None bis zum Ende
-    itunes_gapless: ItunesGapless | None  # iTunSMPB-Angaben des Originals, die die neue Datei auch bekommt
+    timeline_shift_samples: int  # Versatz der Roh-Samples der neuen Datei gegenüber dem Original, nur bei iTunes-Priming unter 576
+    itunes_gapless: ItunesGapless | None  # iTunSMPB-Angaben des Originals, die neue Datei bekommt sie um den Versatz angepasst
     sample_rate: int  # Abtastrate in Hz
     channel_count: int  # Anzahl der Kanäle
     source_frame_count: int  # Musik-Frames des Originals
+
+    @property
+    def encoder_start_sample(self) -> int:
+        """Erstes Roh-Sample des Originals, das der Encoder bekommt"""
+        return RAW_TIMELINE_OFFSET_SAMPLES - self.timeline_shift_samples
 
 
 @dataclass(frozen=True)
@@ -174,7 +180,7 @@ def convert_to_constant_bitrate(
         output_scan = fit_frame_count(output_path, output_scan, plan)
     expected_itunes_gapless = None
     if plan.itunes_gapless is not None:
-        expected_itunes_gapless = adjust_itunes_padding(plan.itunes_gapless, plan, output_scan)
+        expected_itunes_gapless = adjust_itunes_gapless(plan.itunes_gapless, plan, output_scan)
         write_itunes_gapless(output_path, expected_itunes_gapless)
     check_gapless_info(output_path, output_scan, plan, expected_itunes_gapless)
     converted_windows = decode_windows(output_path, plan, window_starts, ffmpeg_command, cancel_event)
@@ -210,6 +216,7 @@ def plan_conversion(scan: Mp3BitrateScan, itunes_gapless: ItunesGapless | None) 
     gapless_case: GaplessCase = "none"
     first_audible_sample = 0
     end_sample = None
+    timeline_shift_samples = 0
     if lame_tag is not None and lame_tag.identifier.startswith(KNOWN_ENCODER_PREFIXES):
         sample_count = raw_sample_count - lame_tag.delay - lame_tag.padding
         if lame_tag.delay != LAME_ENCODER_DELAY_SAMPLES or sample_count <= 0:
@@ -225,6 +232,7 @@ def plan_conversion(scan: Mp3BitrateScan, itunes_gapless: ItunesGapless | None) 
         gapless_case = "itunes"
         first_audible_sample = itunes_gapless.priming + DECODER_DELAY_SAMPLES
         end_sample = first_audible_sample + itunes_gapless.sample_count
+        timeline_shift_samples = max(LAME_ENCODER_DELAY_SAMPLES - itunes_gapless.priming, 0)
         if itunes_gapless.sample_count <= 0 or end_sample > raw_sample_count:
             raise Mp3ConversionFailed("gapless_unsupported", "iTunSMPB passt nicht zur Länge")
     return ConversionPlan(
@@ -232,6 +240,7 @@ def plan_conversion(scan: Mp3BitrateScan, itunes_gapless: ItunesGapless | None) 
         should_write_xing=gapless_case == "lame",
         first_audible_sample=first_audible_sample,
         end_sample=end_sample,
+        timeline_shift_samples=timeline_shift_samples,
         itunes_gapless=itunes_gapless,
         sample_rate=scan.sample_rate,
         channel_count=1 if scan.is_mono else 2,
@@ -249,9 +258,9 @@ def encode_file(
     sample_bytes = BYTES_PER_SAMPLE * plan.channel_count
     first_window_start, window_count = find_window_grid(plan)
     loudest_windows = LoudestWindows(first_window_start * sample_bytes, COMPARISON_WINDOW_SAMPLES * sample_bytes, window_count)
-    lead_in_start = min(plan.first_audible_sample, RAW_TIMELINE_OFFSET_SAMPLES)
-    lead_in = ByteRanges([(lead_in_start * sample_bytes, RAW_TIMELINE_OFFSET_SAMPLES * sample_bytes)])
-    forward_range = (RAW_TIMELINE_OFFSET_SAMPLES * sample_bytes, sys.maxsize if plan.end_sample is None else plan.end_sample * sample_bytes)
+    lead_in_start = min(plan.first_audible_sample, plan.encoder_start_sample)
+    lead_in = ByteRanges([(lead_in_start * sample_bytes, plan.encoder_start_sample * sample_bytes)])
+    forward_range = (plan.encoder_start_sample * sample_bytes, sys.maxsize if plan.end_sample is None else plan.end_sample * sample_bytes)
     commands = [[*ffmpeg_command, *build_decode_arguments(source_path)], [*ffmpeg_command, *build_ffmpeg_arguments(plan, output_path)]]
     decoded_bytes = run_ffmpeg(commands, output_path.parent / LOG_FILE_NAME, [loudest_windows, lead_in], cancel_event, forward_range)
     if plan.end_sample is not None and decoded_bytes < forward_range[1]:
@@ -266,7 +275,7 @@ def encode_file(
 
 def find_window_grid(plan: ConversionPlan) -> tuple[int, int]:
     comparison_end = plan.end_sample if plan.end_sample is not None else plan.source_frame_count * MPEG1_SAMPLES_PER_FRAME
-    first_start = RAW_TIMELINE_OFFSET_SAMPLES + COMPARISON_MARGIN_SAMPLES
+    first_start = plan.encoder_start_sample + COMPARISON_MARGIN_SAMPLES
     window_count = (comparison_end - COMPARISON_MARGIN_SAMPLES - first_start) // COMPARISON_WINDOW_SAMPLES
     if window_count < 1:
         raise Mp3ConversionFailed("too_short")
@@ -324,11 +333,12 @@ def cut_surplus_frames(output_path: Path, frame_count: int) -> None:
         file.truncate(position)
 
 
-def adjust_itunes_padding(itunes_gapless: ItunesGapless, plan: ConversionPlan, output_scan: Mp3BitrateScan) -> ItunesGapless:
-    padding = itunes_gapless.padding + MPEG1_SAMPLES_PER_FRAME * (output_scan.frame_count - plan.source_frame_count)
+def adjust_itunes_gapless(itunes_gapless: ItunesGapless, plan: ConversionPlan, output_scan: Mp3BitrateScan) -> ItunesGapless:
+    priming = itunes_gapless.priming + plan.timeline_shift_samples
+    padding = output_scan.frame_count * MPEG1_SAMPLES_PER_FRAME - priming - itunes_gapless.sample_count
     if padding < 0:
         raise Mp3ConversionFailed("gapless_unsupported", "negatives Padding")
-    return replace(itunes_gapless, padding=padding)
+    return replace(itunes_gapless, priming=priming, padding=padding)
 
 
 def check_gapless_info(
@@ -362,10 +372,11 @@ def decode_windows(
     cancel_event: threading.Event,
 ) -> list[bytes]:
     sample_bytes = BYTES_PER_SAMPLE * plan.channel_count
+    converted_starts = [start + plan.timeline_shift_samples for start in window_starts]
     windows = ByteRanges(
         [
             ((start - COMPARISON_MARGIN_SAMPLES) * sample_bytes, (start + COMPARISON_WINDOW_SAMPLES + COMPARISON_MARGIN_SAMPLES) * sample_bytes)
-            for start in window_starts
+            for start in converted_starts
         ]
     )
     commands = [[*ffmpeg_command, *build_decode_arguments(output_path)]]
