@@ -27,7 +27,7 @@ Verwandte Repos:
 ### Tests
 
 - Entwicklerseite, Board (pytest mit FastAPI-TestClient gegen echte SQLite in `tmp_path`): Verschieben nummeriert lückenlos neu (Index 0, über der Länge, in andere Spalte, unbekannte ID → `404 not_found`), Verschieben ändert `updated_at` nicht, Farbe/Titel/Text schon; PATCH ohne `color` behält die Farbe; Spalte löschen löscht ihre Karten; gelöschte höchste ID wird nicht neu vergeben (`autoincrement`); NUL/Steuerzeichen und IDs über 2⁶³ − 1 → `422`; `user_version` = 2 (mit `hidden_finding` und `file_check_result`), zu neue Datei wird nicht beschrieben; `backup_once()` legt eine Sicherung pro Tag an (Datum Berlin, stündliche Prüfung auch über die Zeitumstellung), räumt `.part`-Reste auf und behält nur 14
-- Entwicklerseite, Python mit pytest: `repo.py` `parse_commits` (Body mit Leerzeilen, Merge-Commit ohne numstat, Umbenennung), `summarize_history` (Typ aus dem Präfix), `week_list` (52 bzw. 12 Wochen lückenlos, Wochenstart Montag in Berlin, Wochenwechsel ohne neuen Commit); `overview.py` (Teilfehler, Zeitlimit, `down_since`, Supabase beim Token-Erneuern weg → nur Supabase-Teile mit Fehler), `language_of`, `parse_batch`; `monitor.py` Ringpuffer (höchstens 1440 Einträge, Ausfall mit `ms` = null)
+- Entwicklerseite, Python mit pytest: `repo.py` `parse_commits` (Body mit Leerzeilen, Merge-Commit ohne numstat, Umbenennung), `summarize_history` (Typ aus dem Präfix), `week_list` (52 bzw. 12 Wochen lückenlos, Wochenstart Montag in Berlin, Wochenwechsel ohne neuen Commit); `overview.py` (Teilfehler, Zeitlimit, `down_since`, Supabase beim Token-Erneuern weg → nur Supabase-Teile mit Fehler), `language_of`, `parse_batch`; `monitor.py` Ringpuffer (höchstens 1440 Einträge, Ausfall mit `ms` = null), `latency_sample` (Laden der letzten 24 h ohne Zukunft, Puffer kürzt nach Zeit, Speichern stündlich/Login/Beenden, Löschen älterer Messungen nur desselben Ziels, doppelte Messung übergangen, gleichzeitiges Speichern ohne Doppelte, Speicherfehler je Ziel nur einmal im Log)
 - Entwicklerseite, Website: Rauchtest im Demo-Modus (`?demo`) mit jsdom: jede Route rendert, Board-Aktionen spiegeln sich im Demo-Speicher, HTML in Commit-Texten/Karten/README landet nicht als Element im DOM
 
 ---
@@ -39,7 +39,7 @@ zamaric-toolchain/
 ├── upload/                   Upload-Tool (Website, Container, siehe unten)
 ├── dev/                      Entwicklerseite (Website, Container, siehe unten)
 ├── vscode-inline/            VS-Code-Erweiterung: Fragen zu markiertem Code an Claude Code im Terminal (siehe README dort)
-└── shared/                   gemeinsamer Code: Python für Login, Sessions, Fehler, Prüfsummen, Dateiinhalt sowie
+└── shared/                   gemeinsamer Code: Python für Login, Sessions, Fehler, Prüfsummen, Dateiinhalt, MP3-Bitraten sowie
                               content_rules.js (Inhaltsregeln für Upload-Tool und Entwicklerseite),
                               eingebunden über additional_contexts in den docker-compose-Dateien
 ```
@@ -111,13 +111,20 @@ upload/
 |---|---|
 | `content_rules.js` | JavaScript für die Websites: Ähnlichkeit, Familien, Variantengruppen und Buchstabenvergleich, Einzähler-Tempo, Instrumente im Zusatz, doppelte und erste Buchstaben. Reine Funktionen ohne DOM, liefern Funde mit Text; Pfad und Meldungscode setzt der Aufrufer (`check.js` im Upload-Tool, `content_checks.js` in der Entwicklerseite) |
 | `file_content.py` | Dateiinhalt für Upload-Tool und Entwicklerseite: `read_mp3_duration_milliseconds` (Länge mit `mutagen`, gerundet auf ms; nicht lesbar oder Länge ≤ 0 → `InvalidFileContent`, auch bei den Fehlern, die `mutagen` bei kaputten Dateien außerhalb von `MutagenError` wirft), `is_pdf_start` (`%PDF` am Anfang), `has_pdf_end` (`%%EOF` in den letzten 1024 Bytes). Braucht `mutagen` in beiden `requirements.txt` |
-| `web.py` | `create_app()`: FastAPI ohne `/docs`, alle Fehler-Handler, `require_own_origin`, `POST /api/login`, `POST /api/logout`, `GET /api/session` |
+| `mp3_bitrate_scan.py` | `scan_mp3_bitrates`: geht eine MP3 Frame für Frame durch (MPEG-1/2/2.5 Layer III) und gibt Frame-Zahl, vorkommende Bitraten, mittlere Bitrate und ob vorn ein Xing-/Info-/VBRI-Kopf steht zurück. Überspringt ID3v2-Tags (auch mit Footer), Datenmüll vor dem ersten Frame (bis 64 KiB) und den Kopf-Frame. Trifft er mitten in der Datei auf kaputte Bytes oder Frames einer anderen MPEG-Version/Abtastrate, sucht er wie ein Player den nächsten gültigen Frame desselben Streams (dessen Nachfolger auch passt oder der genau am Dateiende endet) und zählt weiter; findet er keinen mehr (ID3v1, APE am Ende), ist Schluss. Ein abgeschnittener letzter Frame zählt nicht mit. Mehr als eine Bitrate = VBR/ABR, auch ohne Xing-Kopf (den `mutagen` dafür braucht). Kein Frame oder freies Format → `InvalidMp3Frames`. Nur Standardbibliothek |
+| `web.py` | `create_app()`: FastAPI ohne `/docs`, alle Fehler-Handler, `require_own_origin`, `POST /api/login`, `POST /api/logout`, `GET /api/session`. Optional `on_login`: läuft nach jedem erfolgreichen Login (Entwicklerseite: `monitor.save_samples`, Upload-Tool: keiner) |
 | `sessions.py` | Login, Sessions, Login-Sperre, Token-Erneuerung (`get_fresh_client`). Liest `config.settings` des jeweiligen Tools |
 | `errors.py` | `ApiError`: Fehler mit festem Code für den Browser |
 | `queries.py` | `select_all`: alle Zeilen einer Tabelle seitenweise |
 | `storage.py` | Zugriff auf R2 über den Storage-Worker (`STORAGE_URL`) mit dem Token der Session: `upload_file` (mit SHA-256), `download_file`, `stream_file` (liest gestückelt, nie ganz im Speicher; Aufrufer schließen ihn mit `contextlib.aclosing`), `list_files`, `list_all_files` (beide Buckets), `delete_files`. Worker-Antwort `401` → `unauthorized`, `403` → `forbidden`, sonst `storage_failed` (bei `404` als `StoredFileMissing`, nach außen gleich). Hoch- und Herunterladen warten höchstens 300 s, alles andere 30 s, jeweils pro Verbindungsaufbau und Lesevorgang |
 | `sha256_backfill.py` | `backfill_sha256`: Prüfsumme einer Datei nachtragen, `filter_missing_sha256`, Bucket je Tabelle |
 | `file_cleanup.py` | `remove_unused_files`: Dateiliste aus R2, `unused_files(files)` wählt die unbenutzten, der Worker löscht sie und prüft dabei selbst noch einmal. Auch als Hintergrund-Variante, die nur loggt |
+
+`shared/tests/` testet `mp3_bitrate_scan.py` mit künstlich gebauten Frames (CBR, VBR mit und ohne Kopf, Info/VBRI, alle vier Side-Info-Längen, Tags vorn und hinten, Müll vor dem ersten Frame und mitten in der Datei, Frames anderer Version oder Abtastrate in der Mitte, leere und kaputte Dateien). Braucht nur Python, keine Pakete, und landet nicht im Image (die Dockerfiles kopieren nur `shared/*.py`). Im Repo-Ordner:
+
+```bash
+python3 -m unittest discover -s shared/tests -t shared
+```
 
 ### Konfiguration
 
@@ -634,7 +641,7 @@ Container 2: api                (Python)
   │
   ├── Supabase (Token des Admins, RLS gilt)
   ├── /repo.git (schreibgeschützt eingehängt: nur das .git des App-Repos zamaric auf dem Pi)
-  ├── /data (Volume board-data: Board, ausgeblendete Funde, Ergebnisse der Dateiprüfungen und tägliche Sicherungen)
+  ├── /data (Volume board-data: Board, ausgeblendete Funde, Ergebnisse der Dateiprüfungen, Messungen der Antwortzeit und tägliche Sicherungen)
   ├── Storage-Worker → R2 (Dateiliste, Dateien lesen und löschen)
   └── api.github.com
 ```
@@ -777,12 +784,19 @@ Alle Punkte des [Upload-Tools](#sicherheit) gelten hier genauso: feste Fehlercod
 
 Das Board liegt in `/data/board.sqlite3` im Docker-Volume `board-data`, nicht in Supabase. `board.py` legt Datei und Tabellen beim ersten Zugriff an, mit `journal_mode = wal`, `foreign_keys = on` und `busy_timeout` 5 s. Jeder Zugriff öffnet eine eigene Verbindung in einem Thread und läuft hinter einem Lock in einer Transaktion (`begin immediate`). Es gibt nur einen Worker, der Lock reicht also gegen gleichzeitiges Verschieben.
 
-**Schema-Stand:** steht in `pragma user_version` (derzeit `2`). Die Schritte stehen in `SCHEMA_STEPS` in `board.py`, eine spätere Änderung kommt als neuer Eintrag ans Ende und läuft beim nächsten Start genau einmal, jeweils in einer eigenen Transaktion. Ist die Datei neuer als der Code (z. B. nach dem Zurückgehen auf ein älteres Image), schreibt `board.py` nichts, loggt „Board-Datei hat Schema …“ und antwortet mit `500` (`SchemaTooNew`).
+**Schema-Stand:** steht in `pragma user_version` (derzeit `3`). Die Schritte stehen in `SCHEMA_STEPS` in `board.py`, eine spätere Änderung kommt als neuer Eintrag ans Ende und läuft beim nächsten Start genau einmal, jeweils in einer eigenen Transaktion. Ist die Datei neuer als der Code (z. B. nach dem Zurückgehen auf ein älteres Image), schreibt `board.py` nichts, loggt „Board-Datei hat Schema …“ und antwortet mit `500` (`SchemaTooNew`).
 
 | Stand | Inhalt |
 |---|---|
 | 1 | `board_column`, `board_card` |
 | 2 | `hidden_finding`, `file_check_result` (Panel „Prüfungen“ im Bereich Datenbank) |
+| 3 | `latency_sample` (Messungen der Antwortzeit), mit `if not exists` |
+
+**Zurück auf ein Image vor Stand 3:** Das alte Image lehnt die Datei ab wie unten beschrieben. Schritt 3 legt nur `latency_sample` an, `pragma user_version = 2` reicht also. Die Tabelle darf liegen bleiben: Schritt 3 legt sie mit `if not exists` an und läuft beim nächsten Update deshalb trotzdem durch. Im Ordner `dev`: `docker compose stop api`, dann solange noch das neue Image gebaut ist
+```bash
+docker compose run --rm --no-deps --entrypoint python api -c "import sqlite3; c = sqlite3.connect('/data/board.sqlite3'); c.execute('pragma user_version = 2')"
+```
+und danach den alten Stand auschecken und `docker compose up -d --build`.
 
 **Zurück auf ein Image vor Stand 2:** Das alte Image lehnt die Datei ab (`SchemaTooNew`, Board antwortet mit `500`). Schritt 2 legt nur die zwei Tabellen an und ändert an Spalten und Karten nichts, `pragma user_version = 1` ist also unbedenklich. Damit ein späteres Update Schritt 2 wieder sauber ausführen kann (sonst scheitert `create table`), die zwei Tabellen gleich mit löschen. Dabei gehen die ausgeblendeten Funde und die gespeicherten Ergebnisse der Dateiprüfungen verloren, Board und Karten bleiben. Im Ordner `dev`, in dieser Reihenfolge (sonst legt ein Neustart des laufenden neuen Containers Schritt 2 sofort wieder an):
 1. Optional vorher eine Sicherung holen (siehe „Sicherungen des Boards abholen“).
@@ -830,9 +844,18 @@ Einträge zu Funden, die es nicht mehr gibt, bleiben liegen; sie sind klein und 
 
 | Spalte | Typ | Regeln |
 |---|---|---|
-| `check_name` | text | Primärschlüssel: `sha256_mismatch`, `mp3_invalid` oder `pdf_invalid` |
+| `check_name` | text | Primärschlüssel: `sha256_mismatch`, `mp3_invalid`, `mp3_variable_bitrate` oder `pdf_invalid` |
 | `result` | text | JSON (`json_valid`), Form wie ein Eintrag in `results` von `GET /api/file-checks` |
 | `finished_at` | text (ISO-8601 UTC) | |
+
+**`latency_sample`**: Messungen der Antwortzeit der letzten 24 Stunden (`without rowid`)
+
+| Spalte | Typ | Regeln |
+|---|---|---|
+| `target` | text | Primärschlüssel mit `measured_at`: `supabase` oder `storage` (`Target.key` in `monitor.py`), 1–32 Zeichen |
+| `measured_at` | text (ISO-8601 UTC) | Zeitpunkt der Messung |
+| `milliseconds` | integer | Antwortzeit, `null` ohne Antwort, sonst ≥ 0 |
+| `is_reachable` | integer | 0 oder 1 |
 
 - **Verschieben:** `index` ab 0, zu groß heißt ans Ende. Ziel- und alte Spalte werden in derselben Transaktion lückenlos neu nummeriert, auch nach dem Löschen einer Karte oder Spalte.
 - **Sicherung:** Beim Start des Containers und danach stündlich prüft `backup_once()`, ob es für den Tag (Datum in Berlin) schon eine Sicherung gibt, und sichert sonst die Datei über die Backup-API von SQLite nach `/data/backups/board-JJJJ-MM-TT.sqlite3`. Stündlich statt alle 24 Stunden, damit Zeitumstellung, Laufzeit oder eine beim Booten noch falsche Uhr keinen Tag auslassen. Geschrieben wird zuerst in `….sqlite3.part`, dann umbenannt; ein alter `.part`-Rest des Tages wird vorher gelöscht, Reste anderer Tage beim Aufräumen. Es bleiben die neuesten 14, ältere werden gelöscht. Im Log steht „Board gesichert: …“, ein Fehler nur als „Board nicht gesichert (…)“. Die Sicherungen liegen im selben Volume. Abholen und Wiederherstellen siehe [Starten](#starten-1).
@@ -861,7 +884,7 @@ Für alle gilt die Tabelle unter [Upload-Tool → Endpunkte](#endpunkte) (`401`,
 | `POST` | `/api/hidden-findings` `{ key, check_name }` | `204`. Schon ausgeblendet: nichts passiert | `422` (`key` nicht `^[0-9a-f]{64}$`, `check_name` nicht `^[a-z0-9_]{1,64}$`) |
 | `DELETE` | `/api/hidden-findings/{key}` | `204` | `404`, `422` |
 | `GET` | `/api/file-checks` | `{ running, checks, total, done, failed, finished_at, aborted, last_run_results: { <check>: Ergebnis }, results: { <check>: Ergebnis } }`, verlängert die Session nicht. Ergebnis = `{ finished_at, complete, aborted, total, checked, skipped, failed, missing, findings: [{ check_name, severity, table_name, row_id, song_id, song_name, song_release_at, release_at, bucket, path, detail }] }` | |
-| `POST` | `/api/file-checks` `{ checks: ["sha256_mismatch" \| "mp3_invalid" \| "pdf_invalid", …] }` | `202`, wie `GET`. Läuft schon ein Durchgang, kommt dessen Stand, die Auswahl gilt dann nicht | `422` (leer oder unbekannte Prüfung) |
+| `POST` | `/api/file-checks` `{ checks: ["sha256_mismatch" \| "mp3_invalid" \| "mp3_variable_bitrate" \| "pdf_invalid", …] }` | `202`, wie `GET`. Läuft schon ein Durchgang, kommt dessen Stand, die Auswahl gilt dann nicht | `422` (leer oder unbekannte Prüfung) |
 | `GET` | `/api/files` | `{ unused: [unused_files(files)], missing: [missing_files(files)] }` | `502` |
 | `POST` | `/api/files/cleanup` | `{ removed }` | `401 unauthorized` / `403 forbidden` / `502 storage_failed` / `database_failed` |
 | `GET` | `/api/checksums` | `{ running, total, done, failed }`, verlängert die Session nicht | |
@@ -880,7 +903,7 @@ Für alle gilt die Tabelle unter [Upload-Tool → Endpunkte](#endpunkte) (`401`,
 
 **Prüfsummen nachtragen** (`backfill_missing_sha256`, aus dem Upload-Tool umgezogen): alle Zeilen in `count_in`, `playback` und `sheet_music` mit Datei, aber ohne Prüfsumme. Datei für Datei herunterladen, hashen, über `set_file_sha256` eintragen. Es läuft immer nur ein Durchgang. Fehlt eine Datei im Bucket, wird sie übersprungen und beim nächsten Durchgang wieder versucht. Endet mit der Session. Im Log steht am Ende „Prüfsummen nachgetragen: N, fehlgeschlagen: M“.
 
-**Dateiprüfungen** (`file_checks.py`, ersetzt das frühere „Prüfsummen prüfen“): wählbar `sha256_mismatch` (alle drei Tabellen), `mp3_invalid` (`count_in`, `playback`) und `pdf_invalid` (`sheet_music`), jeweils alle Zeilen mit Datei, auch wartende. Gelesen werden nur die Tabellen der gewählten Prüfungen. Jede Datei wird genau einmal über den Storage-Worker gestreamt (`stream_file`, nie ganz im Speicher): SHA-256, die ersten Bytes und die letzten 1024 Bytes, bei `mp3_invalid` zusätzlich in eine temporäre Datei (bis 16 MiB im Speicher, darüber in `/tmp`), aus der `mutagen` die Länge misst. Zeilen ohne Prüfsumme zählen bei `sha256_mismatch` als `skipped`. Fehlt eine Datei in R2, zählt sie als `missing` (steht schon als `file_missing` in den DB-Regeln), andere nicht abrufbare als `failed` (enthält `missing`).
+**Dateiprüfungen** (`file_checks.py`, ersetzt das frühere „Prüfsummen prüfen“): wählbar `sha256_mismatch` (alle drei Tabellen), `mp3_invalid` und `mp3_variable_bitrate` (je `count_in`, `playback`) und `pdf_invalid` (`sheet_music`), jeweils alle Zeilen mit Datei, auch wartende. Gelesen werden nur die Tabellen der gewählten Prüfungen. Jede Datei wird genau einmal über den Storage-Worker gestreamt (`stream_file`, nie ganz im Speicher): SHA-256, die ersten Bytes und die letzten 1024 Bytes, bei `mp3_invalid` oder `mp3_variable_bitrate` zusätzlich in eine temporäre Datei (bis 16 MiB im Speicher, darüber in `/tmp`), aus der `mutagen` die Länge misst bzw. `scan_mp3_bitrates` die Bitrate jedes Frames liest. Für den Frame-Scan liest `scan_mp3_bitrates` die Datei ganz in den Speicher (ein Playback hat rund 8 MB, geprüft wird eine Datei nach der anderen). Zeilen ohne Prüfsumme zählen bei `sha256_mismatch` als `skipped`. Fehlt eine Datei in R2, zählt sie als `missing` (steht schon als `file_missing` in den DB-Regeln), andere nicht abrufbare als `failed` (enthält `missing`).
 
 - **Vollständig** (`complete`) ist eine Prüfung, wenn der Durchgang nicht abgebrochen ist und `checked + missing == total`. Nur vollständige Ergebnisse ersetzen `results[check]` und landen in `file_check_result` (SQLite), überstehen also einen Neustart. Jeder Durchgang, auch ein abgebrochener, steht in `last_run_results` (nur im Speicher).
 - **Abbruch** wie früher: Session vorbei (`session_ended`), Worker lehnt Token ab (`unauthorized`), kein Admin (`forbidden`), Supabase weg (`database_failed`), 5 Dateien in Folge nicht abrufbar (`storage_failed`; fehlende Dateien zählen nicht mit), Container beendet (`cancelled`), sonst `unexpected`. Jede Anfrage an den Worker wartet höchstens 30 s auf Verbindung und jedes Datenstück. Es läuft immer nur ein Durchgang, unabhängig vom Nachtragen.
@@ -903,7 +926,7 @@ Für alle gilt die Tabelle unter [Upload-Tool → Endpunkte](#endpunkte) (`401`,
 
 **Git:** Ergebnisse liegen je HEAD im Speicher, die Statistik wird pro HEAD nur einmal gerechnet. Die Wochenliste entsteht bei jeder Anfrage neu aus dem heutigen Datum, damit „diese Woche“ auch ohne neuen Commit stimmt. Sprachen nach Dateiendung im Baum von HEAD; Binärdateien und Dateien über 2 MB zählen nur als Dateien. Commit-Art ist das Präfix vor dem Doppelpunkt (`feat`, `fix`, `docs` …), sonst `other`.
 
-**Antwortzeit:** je ein Ringpuffer mit 1440 Messungen (24 Stunden) für Supabase und für den Speicher, im Speicher von Container 2, ein Neustart leert sie. Beide werden gleichzeitig gemessen, höchstens 10 s pro Messung. Supabase: `/auth/v1/health`, erreichbar heißt Status < 500, wie bei der App. Speicher: `/health/storage` des Storage-Workers, der dafür R2 fragt; erreichbar heißt nur Status 200. Die Zeit ist also Pi → Cloudflare → Worker → R2 und zurück, so lange wartet die App, bevor ein Download anfängt. Die Download-Geschwindigkeit selbst misst sie nicht.
+**Antwortzeit:** je ein Ringpuffer mit 1440 Messungen (24 Stunden) für Supabase und für den Speicher, im Speicher von Container 2. Jeder Puffer kürzt bei jeder neuen Messung vorn alles weg, was mehr als 24 Stunden davor liegt, und zeigt so auch nach einer Pause genau 24 Stunden. `save_samples` schreibt die noch nicht gespeicherten Messungen nach `latency_sample`: stündlich aus der Messschleife, nach jedem erfolgreichen Login (`on_login` von `create_app`) und beim Beenden des Containers (`monitor.stop()` im lifespan, also auch bei `docker compose up -d --build`). Damit das auch während einer laufenden Dateiprüfung vor dem harten Stopp von Docker nach 10 s passiert, startet uvicorn mit `--timeout-graceful-shutdown 5` und bricht offene Hintergrundaufgaben nach 5 s ab. Ein Fehler in `on_login` wird nur geloggt („Nach dem Login fehlgeschlagen“), der Login gelingt trotzdem. Dabei werden Einträge desselben Ziels gelöscht, die mehr als 24 Stunden vor der neuesten Messung liegen. Beim Start lädt `monitor.py` die Messungen der letzten 24 Stunden bis „jetzt“ in die Ringpuffer zurück (nichts mit Zeitpunkt in der Zukunft). Ein Neubau hinterlässt also nur eine Lücke, ein Absturz oder Stromausfall verliert höchstens die letzte Stunde. Klappt das Speichern nicht, bleiben die Messungen ungespeichert im Speicher, es steht je Ziel einmal „Messungen nicht gespeichert: …“ im Log und erst wieder „…: Messungen werden wieder gespeichert“, wenn es klappt. Beide werden gleichzeitig gemessen, höchstens 10 s pro Messung. Supabase: `/auth/v1/health`, erreichbar heißt Status < 500, wie bei der App. Speicher: `/health/storage` des Storage-Workers, der dafür R2 fragt; erreichbar heißt nur Status 200. Die Zeit ist also Pi → Cloudflare → Worker → R2 und zurück, so lange wartet die App, bevor ein Download anfängt. Die Download-Geschwindigkeit selbst misst sie nicht.
 
 ### Bereiche der Website
 
@@ -961,12 +984,13 @@ Navigation über den Hash (`#overview` als Start, `#board`, `#repo`, `#database`
     | `letters_differ_between_variants` | warning | Buchstaben einer Variante weichen von der Hauptvariante der Gruppe ab |
     | `letter_time_differs_between_variants` | warning | einzelner Buchstabe einer Variante mehr als 3 s neben der erwarteten Stelle |
     | `part_without_viewers` | warning | Stimme mit Noten, die keinem Instrument zugeordnet ist. Ein Fund je Stimme über alle Songs (gezählt nach Freigabe aller wartenden Änderungen), daneben „n Notenblätter in m Songs“; die Zahlen gehören nicht zum Schlüssel |
-  - **Abschnitt Dateien:** die Dateiprüfungen aus `/api/file-checks` (siehe [Endpunkte](#endpunkte-1)). Gehören nicht zu „Alle prüfen“, weil sie jede Datei aus R2 laden. „Prüfen“ in einer Zeile startet einen Durchgang nur mit dieser Prüfung, „Alle Dateiprüfungen“ im Kopf des Abschnitts alle drei in einem Durchgang, mit Fortschritt wie beim Nachtragen (`backgroundJob` in `views.js`). Gezeigt wird das letzte vollständige Ergebnis (bleibt über Neustarts erhalten), gibt es noch keins, das des letzten unvollständigen Durchgangs mit Hinweis. Ist der letzte Durchgang neuer und unvollständig, steht darunter „Letzter Durchgang unvollständig (x von y geprüft, n nicht abrufbar, m Dateien fehlen in R2, abgebrochen: …, k Funde im abgebrochenen Lauf)“. Fehlende Dateien stehen auch beim vollständigen Ergebnis als Hinweis da.
+  - **Abschnitt Dateien:** die Dateiprüfungen aus `/api/file-checks` (siehe [Endpunkte](#endpunkte-1)). Gehören nicht zu „Alle prüfen“, weil sie jede Datei aus R2 laden. „Prüfen“ in einer Zeile startet einen Durchgang nur mit dieser Prüfung, „Alle Dateiprüfungen“ im Kopf des Abschnitts alle vier in einem Durchgang, mit Fortschritt wie beim Nachtragen (`backgroundJob` in `views.js`). Gezeigt wird das letzte vollständige Ergebnis (bleibt über Neustarts erhalten), gibt es noch keins, das des letzten unvollständigen Durchgangs mit Hinweis. Ist der letzte Durchgang neuer und unvollständig, steht darunter „Letzter Durchgang unvollständig (x von y geprüft, n nicht abrufbar, m Dateien fehlen in R2, abgebrochen: …, k Funde im abgebrochenen Lauf)“. Fehlende Dateien stehen auch beim vollständigen Ergebnis als Hinweis da.
 
     | Prüfung | Schwere | Meldet |
     |---|---|---|
     | `sha256_mismatch` | error | SHA-256 der Datei in R2 weicht von `sha256` der Zeile ab. Zeilen ohne Prüfsumme werden übersprungen (sie meldet `missing_sha256`) |
     | `mp3_invalid` | error / warning | error: `mutagen` kann die MP3 nicht lesen. warning: gemessene Länge weicht um mehr als 50 ms von `duration_ms` ab |
+    | `mp3_variable_bitrate` | error / warning | error: `scan_mp3_bitrates` findet keine Layer-III-Frames. warning: Frames mit mehr als einer Bitrate (VBR/ABR), Detail mit mittlerer Bitrate, Spanne und „ohne Xing-Kopf“. In VBR-Dateien springen iOS und Android nur ungefähr an eine Stelle, die Buchstaben-Einsätze nach dem Einzähler landen daneben |
     | `pdf_invalid` | error | PDF beginnt nicht mit `%PDF` oder hat kein `%%EOF` in den letzten 1024 Bytes |
   - **Unbenutzte Dateien** (`unused_files(files)`), Knopf „Löschen“ mit Rückfrage, danach laden Dateien und Speicher neu und die DB-Regeln laufen erneut. Fehlende Dateien stehen nur in den DB-Regeln (`file_missing`).
   - **Speicher** je Bucket mit den 20 größten Dateien, **Wartende Freigaben**, **Cron-Läufe** (rechts neben den drei anderen, so viele Läufe wie in die Höhe passen, ältere aufklappbar; Meldung nur bei Fehlschlag).
