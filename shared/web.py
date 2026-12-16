@@ -49,7 +49,7 @@ def create_app(lifespan=None, on_login: Callable[[], Awaitable[None]] | None = N
         song_suffix = f" song={error.song_label!r}" if error.song_label else ""
         detail_suffix = f" ({error.detail})" if error.detail else ""
         logger.warning("%s %s → %s %s%s%s", request.method, request.url.path, error.status, error.code, song_suffix, detail_suffix)
-        return JSONResponse({"error": error.code}, status_code=error.status)
+        return JSONResponse({**error.response_fields, "error": error.code}, status_code=error.status)
 
     @app.exception_handler(RequestValidationError)
     async def handle_invalid_request(request: Request, error: RequestValidationError) -> JSONResponse:

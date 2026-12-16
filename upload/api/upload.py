@@ -37,7 +37,8 @@ logger = logging.getLogger("upload")  # Logger der Upload-API
 # Obergrenzen, siehe README → Sicherheit. Die Grenze für die ganze Anfrage
 # (500 MB) setzt nginx in Container 1, bevor die Anfrage hier ankommt.
 MAXIMUM_FILES = 300  # Höchstzahl der Dateien pro Anfrage
-MAXIMUM_FILE_BYTES = 50 * 1024 * 1024  # Höchstgröße einer Datei (50 MB)
+MAXIMUM_SHEET_MUSIC_FILE_BYTES = 50 * 1024 * 1024  # Höchstgröße einer Noten-PDF (50 MB)
+MAXIMUM_AUDIO_FILE_BYTES = 30 * 1024 * 1024  # Höchstgröße einer MP3 (30 MB), wie im Storage-Worker
 MAXIMUM_FIELD_BYTES = 1024 * 1024  # Höchstgröße der Textfelder manifest und paths
 
 STATUS_BY_DATABASE_ERROR = {  # HTTP-Status je Fehler von import_song und update_song (raise exception '<code>')
@@ -49,6 +50,8 @@ STATUS_BY_DATABASE_ERROR = {  # HTTP-Status je Fehler von import_song und update
 PATH_LIST_ADAPTER = TypeAdapter(list[str])  # Prüfer für das Textfeld paths
 SOURCE_FILE_NAME = "source.mp3"  # Name der hochgeladenen MP3 im Arbeitsordner der Umwandlung
 MAXIMUM_SPOOLED_FILE_BYTES = 1024 * 1024  # Größe, ab der die umgewandelte MP3 wie bei Starlette auf die Platte wandert
+UNEXPECTED_CONVERSION_REASON = "unexpected"  # Grund für Ausnahmen außerhalb der Umwandlung, etwa beim Kopieren
+TECHNICAL_CONVERSION_REASONS = frozenset({"ffmpeg_failed", "ffmpeg_timeout", "cancelled", UNEXPECTED_CONVERSION_REASON})  # Gründe, bei denen nicht die Datei schuld ist
 RECORD_ATTEMPT_COUNT = 2  # Anzahl der Versuche, die Umwandlungen in audio_conversion einzutragen
 RECORD_RETRY_DELAY_SECONDS = 2  # Wartezeit vor dem nächsten Eintragsversuch, damit kurze Aussetzer vorbei sind
 
@@ -160,9 +163,11 @@ def read_form(form, manifest_model: type[BaseModel]) -> tuple[BaseModel, dict[st
         raise ApiError(422, "unexpected_file", f"nicht im Manifest: {sorted(unexpected_paths)[0]!r}")
 
     files_by_path = dict(zip(paths, files))
+    sheet_music_paths = {sheet_music_entry.path for sheet_music_entry in manifest.sheet_music}
     for path, file in files_by_path.items():
-        if (file.size or 0) > MAXIMUM_FILE_BYTES:
-            raise ApiError(413, "too_large", f"{path!r} ist größer als 50 MB")
+        maximum_bytes = MAXIMUM_SHEET_MUSIC_FILE_BYTES if path in sheet_music_paths else MAXIMUM_AUDIO_FILE_BYTES
+        if (file.size or 0) > maximum_bytes:
+            raise ApiError(413, "too_large", f"{path!r} ist größer als {maximum_bytes // (1024 * 1024)} MB")
     return manifest, files_by_path
 
 
@@ -231,22 +236,40 @@ async def convert_variable_bitrate_files(
                 (rehearsal_mark.position_ms for rehearsal_mark in playback.letters), default=None
             )
     source_sha256_by_path = {}
+    failures: list[tuple[str, str, str | None]] = []
     for path, latest_rehearsal_mark_milliseconds in latest_rehearsal_mark_milliseconds_by_path.items():
         try:
             converted = await asyncio.to_thread(
                 convert_uploaded_file, files_by_path[path], duration_by_path[path], latest_rehearsal_mark_milliseconds
             )
+        except Mp3ConversionFailed as error:
+            failures.append((path, error.reason, error.detail))
+            continue
         except Exception as error:
-            reason = f"{error.reason}: {error.detail}" if isinstance(error, Mp3ConversionFailed) else type(error).__name__
-            logger.warning("MP3 nicht umgewandelt, Original bleibt: %r (%s)", path, reason)
+            logger.exception("MP3 nicht umgewandelt: %r", path)
+            failures.append((path, UNEXPECTED_CONVERSION_REASON, type(error).__name__))
             continue
         if converted is None:
             continue
         logger.info("MP3 umgewandelt: %r, %s, Δ %+d ms", path, converted.gapless_case, converted.duration_milliseconds - duration_by_path[path])
+        converted_size = files_by_path[path].size
+        if converted_size > MAXIMUM_AUDIO_FILE_BYTES:
+            failures.append((path, "converted_too_large", f"{converted_size} Bytes"))
+            continue
         source_sha256_by_path[path] = sha256_by_path[path]
         sha256_by_path[path] = converted.sha256
         duration_by_path[path] = converted.duration_milliseconds
+    if failures:
+        raise build_conversion_error(failures)
     return source_sha256_by_path
+
+
+def build_conversion_error(failures: list[tuple[str, str, str | None]]) -> ApiError:
+    failed_files = [{"path": path, "reason": reason, "is_technical": reason in TECHNICAL_CONVERSION_REASONS} for path, reason, _ in failures]
+    has_technical_failure = any(failed_file["is_technical"] for failed_file in failed_files)
+    status, code = (503, "conversion_failed") if has_technical_failure else (422, "unconvertible_mp3")
+    detail = "; ".join(f"{path!r} {reason}: {reason_detail}" for path, reason, reason_detail in failures)
+    return ApiError(status, code, detail, response_fields={"files": failed_files})
 
 
 def convert_uploaded_file(file: UploadFile, duration_milliseconds: int, latest_rehearsal_mark_milliseconds: int | None) -> ConvertedMp3 | None:

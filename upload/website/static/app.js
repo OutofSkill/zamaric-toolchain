@@ -75,7 +75,27 @@ const uploadErrors = { // Fehlertexte zu den Fehlercodes des Uploads
   unexpected_file: "Datei zu viel. Ordner neu einlesen und erneut versuchen.",
   invalid_file_content: "Eine Datei ist beschädigt.",
   storage_failed: "Speichern fehlgeschlagen. Später erneut versuchen.",
+  storage_rejected: "Nicht hochgeladen. Der Speicher hat eine Datei abgelehnt.",
   database_failed: "Eintragen fehlgeschlagen. Später erneut versuchen.",
+};
+
+const conversionReasons = { // Lesbare Gründe, warum sich eine VBR-MP3 nicht in CBR umwandeln ließ
+  invalid_mp3: "MP3 nicht lesbar",
+  sample_rate_unsupported: "Abtastrate unter 32 kHz",
+  gapless_unsupported: "Gapless-Angaben nicht übertragbar",
+  too_short: "zu kurz zum Vergleichen",
+  leading_audio_cut: "Anfang würde abgeschnitten",
+  frame_count_mismatch: "zu wenige Frames",
+  output_mismatch: "Ergebnis nicht wie erwartet",
+  offset_mismatch: "Zeitachse verschoben",
+  length_mismatch: "Länge weicht ab",
+  rehearsal_mark_beyond_end: "Buchstabe hinter dem Ende",
+  converted_too_large: "nach der Umwandlung größer als 30 MB",
+};
+
+const conversionHints = { // Hinweise je Grund, bei denen ein Export mit konstanter Bitrate nicht hilft
+  invalid_mp3: "Bitte neu exportieren.",
+  converted_too_large: "Bitte kürzer exportieren.",
 };
 
 const loginErrors = { // Fehlertexte zu den Fehlercodes der Anmeldung
@@ -92,7 +112,7 @@ const groupTitles = { // Überschriften der Meldungsgruppen je Code
   unexpected_folder: "Unerlaubter Unterordner",
   wrong_file_type: "Falscher Dateityp",
   invalid_file_content: "Datei lässt sich nicht lesen",
-  file_too_large: "Datei größer als 50 MB",
+  file_too_large: "Datei zu groß (MP3 über 30 MB, PDF über 50 MB)",
   whitespace_issue: "Überflüssige Leerzeichen",
   invisible_character: "Unsichtbares Zeichen im Namen",
   invisible_character_text: "Unsichtbares Zeichen in der TXT",
@@ -3429,7 +3449,14 @@ function buildUploadCard() {
     createElement(
       "div",
       { class: "upload-footer" },
-      upload?.status === "failed" ? createElement("p", { class: "form-error", role: "alert" }, upload.text) : null,
+      upload?.status === "failed"
+        ? createElement(
+            "div",
+            { class: "form-error", role: "alert" },
+            createElement("p", {}, upload.text),
+            upload.fileMessages?.length ? createElement("ul", {}, upload.fileMessages.map((fileMessage) => createElement("li", {}, fileMessage))) : null,
+          )
+        : null,
       isRunning
         ? createElement(
             "div",
@@ -3594,16 +3621,13 @@ function startUpload() {
       renderLogin("Anmeldung abgelaufen. Bitte neu anmelden.");
       return;
     } else {
-      let errorCode = null;
+      let errorBody = null;
       try {
-        errorCode = JSON.parse(uploadRequest.responseText).error;
+        errorBody = JSON.parse(uploadRequest.responseText);
       } catch {
-        errorCode = null;
+        errorBody = null;
       }
-      state.upload = {
-        status: "failed",
-        text: getOwnValue(uploadErrors, errorCode) ?? `Upload fehlgeschlagen (${uploadRequest.status}).`,
-      };
+      state.upload = { status: "failed", ...describeUploadError(errorBody, uploadRequest.status) };
     }
     render();
   });
@@ -3612,6 +3636,36 @@ function startUpload() {
     render();
   });
   uploadRequest.send(formData);
+}
+
+function describeUploadError(errorBody, status) {
+  const errorCode = typeof errorBody?.error === "string" ? errorBody.error : null;
+  if (errorCode === "unconvertible_mp3" || errorCode === "conversion_failed") {
+    const failedFiles = Array.isArray(errorBody.files) ? errorBody.files : [];
+    return { text: describeConversionHeading(failedFiles), fileMessages: failedFiles.map(describeConversionFailure) };
+  }
+  if (errorCode === "storage_rejected" && typeof errorBody.message === "string") {
+    return { text: `Nicht hochgeladen. Der Speicher hat eine Datei abgelehnt: ${errorBody.message}.`, fileMessages: [] };
+  }
+  return { text: getOwnValue(uploadErrors, errorCode) ?? `Upload fehlgeschlagen (${status}).`, fileMessages: [] };
+}
+
+function describeConversionHeading(failedFiles) {
+  const isSingleFile = failedFiles.length === 1;
+  if (failedFiles.length > 0 && failedFiles.every((failedFile) => failedFile?.reason === "invalid_mp3")) {
+    return isSingleFile ? "Nicht hochgeladen. Diese Datei ist keine gültige MP3-Datei:" : "Nicht hochgeladen. Diese Dateien sind keine gültigen MP3-Dateien:";
+  }
+  return isSingleFile
+    ? "Nicht hochgeladen. Diese MP3 ließ sich nicht in konstante Bitrate umwandeln:"
+    : "Nicht hochgeladen. Diese MP3s ließen sich nicht in konstante Bitrate umwandeln:";
+}
+
+function describeConversionFailure(failedFile) {
+  const fileLabel = typeof failedFile?.path === "string" ? `„${getBaseName(failedFile.path)}“` : "Eine MP3";
+  if (failedFile?.is_technical === true) return `${fileLabel}: gerade nicht umwandelbar. Später erneut versuchen.`;
+  const reason = getOwnValue(conversionReasons, failedFile?.reason) ?? "Umwandlung gescheitert";
+  const hint = getOwnValue(conversionHints, failedFile?.reason) ?? "Bitte als MP3 mit konstanter Bitrate (CBR) exportieren.";
+  return `${fileLabel}: ${reason}. ${hint}`;
 }
 
 /** Gibt den gewählten Freigabetag zurück, bei „Frühestmöglich“ den frühesten */

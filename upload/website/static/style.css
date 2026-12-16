@@ -361,6 +361,11 @@ input[type="radio"] {
   display: none;
 }
 
+.form-error ul {
+  margin: 4px 0 0;
+  padding-left: 20px;
+}
+
 .login {
   gap: 10px;
 }

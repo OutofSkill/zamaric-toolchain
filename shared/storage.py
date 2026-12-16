@@ -18,6 +18,8 @@ LONG_TIMEOUT_SECONDS = 300  # Standard-Timeout für Up- und Downloads in Sekunde
 SHORT_TIMEOUT_SECONDS = 30  # Timeout für Listen, Löschen und Streams in Sekunden
 DELETE_BATCH_SIZE = 100  # Dateinamen pro Löschanfrage, Obergrenze des Workers
 USER_AGENT = "zamaric-toolchain/1.0"  # User-Agent für Anfragen an den Storage-Worker
+REJECTION_STATUSES = frozenset({413, 422})  # Worker-Status, deren Text die Website als Grund der Ablehnung zeigt
+MAXIMUM_REJECTION_MESSAGE_LENGTH = 200  # Höchstlänge eines durchgereichten Worker-Texts, längere gelten als unlesbar
 
 
 class StoredFileMissing(ApiError):
@@ -146,5 +148,21 @@ def check_worker_response(response: httpx.Response, description: str) -> None:
         raise ApiError(403, "forbidden", f"{description}: kein Admin")
     if response.status_code == 404:
         raise StoredFileMissing(description)
+    rejection_message = read_rejection_message(response) if response.status_code in REJECTION_STATUSES else None
+    if rejection_message is not None:
+        raise ApiError(
+            response.status_code,
+            "storage_rejected",
+            f"{description}: Status {response.status_code} {rejection_message}",
+            response_fields={"message": rejection_message},
+        )
     if not response.is_success:
         raise ApiError(502, "storage_failed", f"{description}: Status {response.status_code}")
+
+
+def read_rejection_message(response: httpx.Response) -> str | None:
+    try:
+        message = response.json().get("error")
+    except (ValueError, AttributeError, httpx.ResponseNotRead):
+        return None
+    return message if isinstance(message, str) and 0 < len(message) <= MAXIMUM_REJECTION_MESSAGE_LENGTH else None

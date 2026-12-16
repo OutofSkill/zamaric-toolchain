@@ -6,7 +6,10 @@ ID3V2_HEADER_BYTES = 10  # Länge des ID3v2-Kopfs und seines Footers
 ID3V2_FOOTER_FLAG = 0x10  # Flag-Bit für einen Footer hinter dem ID3v2-Tag
 FRAME_HEADER_BYTES = 4  # Länge eines MPEG-Frame-Kopfs
 MPEG1_VERSION = 0b11  # Versionsbits von MPEG-1
+RESERVED_VERSION = 0b01  # Reservierte Versionsbits
+LAYER_1 = 0b11  # Layer-Bits von Layer I
 LAYER_3 = 0b01  # Layer-Bits von Layer III
+RESERVED_LAYER = 0b00  # Reservierte Layer-Bits
 MONO_CHANNEL_MODE = 0b11  # Kanalmodus-Bits von Mono
 FREE_BITRATE_INDEX = 0  # Bitraten-Index des freien Formats, nicht unterstützt
 BAD_BITRATE_INDEX = 15  # Ungültiger Bitraten-Index
@@ -16,6 +19,14 @@ MPEG2_SAMPLES_PER_FRAME = 576  # Samples je Layer-III-Frame bei MPEG-2 und 2.5
 MPEG1_BITRATES = (0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320)  # kbit/s je Index, MPEG-1
 MPEG2_BITRATES = (0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160)  # kbit/s je Index, MPEG-2 und 2.5
 BITRATES_BY_VERSION = {MPEG1_VERSION: MPEG1_BITRATES, 0b10: MPEG2_BITRATES, 0b00: MPEG2_BITRATES}  # kbit/s-Tabelle je Versionsbits, Layer III
+MPEG1_LAYER1_BITRATES = (0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448)  # kbit/s je Index, MPEG-1 Layer I
+MPEG2_LAYER1_BITRATES = (0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256)  # kbit/s je Index, MPEG-2 und 2.5 Layer I
+MPEG1_LAYER2_BITRATES = (0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384)  # kbit/s je Index, MPEG-1 Layer II
+LAYER1_BITRATES_BY_VERSION = {MPEG1_VERSION: MPEG1_LAYER1_BITRATES, 0b10: MPEG2_LAYER1_BITRATES, 0b00: MPEG2_LAYER1_BITRATES}  # kbit/s-Tabelle je Versionsbits, Layer I
+LAYER2_BITRATES_BY_VERSION = {MPEG1_VERSION: MPEG1_LAYER2_BITRATES, 0b10: MPEG2_BITRATES, 0b00: MPEG2_BITRATES}  # kbit/s-Tabelle je Versionsbits, Layer II
+LAYER1_SAMPLES_PER_FRAME = 384  # Samples je Layer-I-Frame
+LAYER1_SLOT_BYTES = 4  # Länge eines Slots bei Layer I, Frame-Länge und Padding zählen in Slots
+LAYER2_SAMPLES_PER_FRAME = 1152  # Samples je Layer-II-Frame in allen Versionen
 SAMPLE_RATES_BY_VERSION = {  # Abtastraten in Hz je Index und Version
     MPEG1_VERSION: (44100, 48000, 32000),
     0b10: (22050, 24000, 16000),
@@ -34,6 +45,16 @@ LAME_DELAY_OFFSET = 21  # Abstand von Delay und Padding (zusammen 3 Bytes) zum A
 VBRI_TAG = b"VBRI"  # Kennung eines VBRI-Kopfs (Fraunhofer)
 VBRI_OFFSET = 36  # Abstand der VBRI-Kennung vom Frame-Anfang
 MAXIMUM_SYNC_SEARCH_BYTES = 64 * 1024  # Suchbereich für den ersten Frame hinter den Tags
+MAXIMUM_IRREGULARITIES = 2  # Abweichungen hinter dem ersten Frame (fremde Frames, Lücken, Tags, übersprungene Frame-Köpfe), die noch durchgehen
+ID3V2_TAG = b"ID3"  # Kennung am Anfang eines ID3v2-Tags
+ID3V1_TAG = b"TAG"  # Kennung eines ID3v1-Tags
+ID3V1_TAG_BYTES = 128  # Länge eines ID3v1-Tags
+APE_TAG = b"APETAGEX"  # Kennung in Kopf und Footer eines APE-Tags
+APE_HEADER_BYTES = 32  # Länge von Kopf und Footer eines APE-Tags
+APE_VERSIONS = (1000, 2000)  # Versionen von APEv1 und APEv2
+APE_HAS_HEADER_FLAG = 0x80000000  # Flag-Bit: das Tag hat einen Kopf
+APE_IS_HEADER_FLAG = 0x20000000  # Flag-Bit: dieser Block ist der Kopf, nicht der Footer
+MAXIMUM_TAG_PADDING_BYTES = 4096  # Nullbytes hinter der angegebenen Tag-Größe, die noch zum Tag zählen (Padding, das der Tagger nicht mitgezählt hat)
 
 
 @dataclass(frozen=True)
@@ -68,6 +89,12 @@ class Mp3FrameHeader:
     frame_bytes: int  # Länge des ganzen Frames samt Kopf
 
 
+@dataclass(frozen=True)
+class KnownTag:
+    start: int  # Position des ersten Tag-Bytes
+    end: int  # Position direkt hinter dem Tag
+
+
 class InvalidMp3Frames(ValueError):
     pass
 
@@ -82,18 +109,36 @@ def scan_mp3_bitrates(file: BinaryIO) -> Mp3BitrateScan:
         lame_tag = read_lame_tag(mp3_bytes, position, first_header)
         position += first_header.frame_bytes
     frame_counts_by_bitrate: dict[int, int] = {}
-    while position < len(mp3_bytes):
+    irregularity_count = 0
+    while position < len(mp3_bytes) and irregularity_count <= MAXIMUM_IRREGULARITIES:
         header = read_frame_header(mp3_bytes, position)
-        if header is None or not belongs_to_stream(header, first_header):
-            position = find_chained_frame(mp3_bytes, position + 1, len(mp3_bytes), first_header)
-            if position == -1:
+        is_stream_header = header is not None and belongs_to_stream(header, first_header)
+        if is_stream_header and position + header.frame_bytes <= len(mp3_bytes):
+            bitrate = header.kilobits_per_second
+            frame_counts_by_bitrate[bitrate] = frame_counts_by_bitrate.get(bitrate, 0) + 1
+            position += header.frame_bytes
+        elif header is not None and is_followed_by_frame(mp3_bytes, position, header):
+            irregularity_count += 1
+            position += header.frame_bytes
+        else:
+            next_position = find_chained_frame(mp3_bytes, position + 1, len(mp3_bytes), None)
+            is_truncated_last_frame = is_stream_header and next_position == -1
+            gap_end = len(mp3_bytes) if next_position == -1 else next_position
+            known_tag = find_known_tag(mp3_bytes, position, gap_end)
+            if known_tag is not None and known_tag.start == position:
+                irregularity_count += 1
+                position = known_tag.end
+                continue
+            if known_tag is not None:
+                gap_end = known_tag.start
+            irregularity_count += count_frame_headers(mp3_bytes, position + 1 if is_truncated_last_frame else position, gap_end)
+            if gap_end == len(mp3_bytes):
                 break
-            continue
-        if position + header.frame_bytes > len(mp3_bytes):
-            break
-        bitrate = header.kilobits_per_second
-        frame_counts_by_bitrate[bitrate] = frame_counts_by_bitrate.get(bitrate, 0) + 1
-        position += header.frame_bytes
+            if not is_truncated_last_frame:
+                irregularity_count += 1
+            position = gap_end
+    if irregularity_count > MAXIMUM_IRREGULARITIES:
+        raise InvalidMp3Frames(f"mit mehr als {MAXIMUM_IRREGULARITIES} Abweichungen im Frame-Strom")
     frame_count = sum(frame_counts_by_bitrate.values())
     if frame_count == 0:
         raise InvalidMp3Frames("ohne Musik-Frames")
@@ -111,14 +156,22 @@ def scan_mp3_bitrates(file: BinaryIO) -> Mp3BitrateScan:
 
 def skip_id3v2_tags(mp3_bytes: bytes) -> int:
     position = 0
-    while mp3_bytes.startswith(b"ID3", position) and position + ID3V2_HEADER_BYTES <= len(mp3_bytes):
-        size_bytes = mp3_bytes[position + 6 : position + ID3V2_HEADER_BYTES]
-        if any(size_byte & 0x80 for size_byte in size_bytes):
-            break
-        tag_bytes = (size_bytes[0] << 21) | (size_bytes[1] << 14) | (size_bytes[2] << 7) | size_bytes[3]
-        has_footer = mp3_bytes[position + 5] & ID3V2_FOOTER_FLAG != 0
-        position += ID3V2_HEADER_BYTES + tag_bytes + (ID3V2_HEADER_BYTES if has_footer else 0)
+    tag_end = read_id3v2_tag_end(mp3_bytes, position)
+    while tag_end != -1:
+        position = tag_end
+        tag_end = read_id3v2_tag_end(mp3_bytes, position)
     return position
+
+
+def read_id3v2_tag_end(mp3_bytes: bytes, position: int) -> int:
+    if not mp3_bytes.startswith(ID3V2_TAG, position) or position + ID3V2_HEADER_BYTES > len(mp3_bytes):
+        return -1
+    size_bytes = mp3_bytes[position + 6 : position + ID3V2_HEADER_BYTES]
+    if any(size_byte & 0x80 for size_byte in size_bytes):
+        return -1
+    tag_bytes = (size_bytes[0] << 21) | (size_bytes[1] << 14) | (size_bytes[2] << 7) | size_bytes[3]
+    has_footer = mp3_bytes[position + 5] & ID3V2_FOOTER_FLAG != 0
+    return position + ID3V2_HEADER_BYTES + tag_bytes + (ID3V2_HEADER_BYTES if has_footer else 0)
 
 
 def find_first_frame(mp3_bytes: bytes, start: int) -> int:
@@ -198,3 +251,114 @@ def read_lame_tag(mp3_bytes: bytes, position: int, header: Mp3FrameHeader) -> La
         return None
     delay_and_padding = int.from_bytes(mp3_bytes[lame_position + LAME_DELAY_OFFSET : lame_position + LAME_DELAY_OFFSET + 3], "big")
     return LameTag(identifier=identifier_bytes.decode("ascii"), delay=delay_and_padding >> 12, padding=delay_and_padding & 0xFFF)
+
+
+def is_followed_by_frame(mp3_bytes: bytes, position: int, header: Mp3FrameHeader) -> bool:
+    """Prüft, ob hinter dem Frame an [position] ein gültiger Frame-Kopf oder das Dateiende steht"""
+    next_position = position + header.frame_bytes
+    return next_position == len(mp3_bytes) or read_frame_header(mp3_bytes, next_position) is not None
+
+
+def find_known_tag(mp3_bytes: bytes, start: int, end: int) -> KnownTag | None:
+    """Gibt das vertrauenswürdige ID3v2- oder APE-Tag zurück, das als erstes zwischen [start] und [end] beginnt"""
+    known_tags = [tag for tag in (find_id3v2_tag(mp3_bytes, start, end), find_ape_tag(mp3_bytes, start, end)) if tag is not None]
+    return min(known_tags, key=lambda tag: tag.start, default=None)
+
+
+def find_id3v2_tag(mp3_bytes: bytes, start: int, end: int) -> KnownTag | None:
+    position = mp3_bytes.find(ID3V2_TAG, start, end)
+    while position != -1:
+        tag_end = find_trusted_tag_end(mp3_bytes, read_id3v2_tag_end(mp3_bytes, position))
+        if tag_end != -1:
+            return KnownTag(start=position, end=tag_end)
+        position = mp3_bytes.find(ID3V2_TAG, position + 1, end)
+    return None
+
+
+def find_trusted_tag_end(mp3_bytes: bytes, tag_end: int) -> int:
+    if not 0 <= tag_end <= len(mp3_bytes):
+        return -1
+    bytes_behind_tag = mp3_bytes[tag_end : tag_end + MAXIMUM_TAG_PADDING_BYTES]
+    landing_position = tag_end + len(bytes_behind_tag) - len(bytes_behind_tag.lstrip(b"\x00"))
+    is_trusted = (
+        landing_position == len(mp3_bytes)
+        or read_frame_header(mp3_bytes, landing_position) is not None
+        or read_id3v2_tag_end(mp3_bytes, landing_position) != -1
+        or mp3_bytes.startswith(APE_TAG, landing_position)
+        or (landing_position + ID3V1_TAG_BYTES == len(mp3_bytes) and mp3_bytes.startswith(ID3V1_TAG, landing_position))
+    )
+    return landing_position if is_trusted else -1
+
+
+def find_ape_tag(mp3_bytes: bytes, start: int, end: int) -> KnownTag | None:
+    position = mp3_bytes.find(APE_TAG, start, end)
+    while position != -1:
+        ape_tag = read_ape_tag(mp3_bytes, position)
+        if ape_tag is not None and start <= ape_tag.start < end:
+            tag_end = find_trusted_tag_end(mp3_bytes, ape_tag.end)
+            if tag_end != -1:
+                return KnownTag(start=ape_tag.start, end=tag_end)
+        position = mp3_bytes.find(APE_TAG, position + 1, end)
+    return None
+
+
+def read_ape_tag(mp3_bytes: bytes, position: int) -> KnownTag | None:
+    if position + APE_HEADER_BYTES > len(mp3_bytes) or not mp3_bytes.startswith(APE_TAG, position):
+        return None
+    version = int.from_bytes(mp3_bytes[position + 8 : position + 12], "little")
+    tag_bytes = int.from_bytes(mp3_bytes[position + 12 : position + 16], "little")
+    flags = int.from_bytes(mp3_bytes[position + 20 : position + 24], "little")
+    if version not in APE_VERSIONS or tag_bytes < APE_HEADER_BYTES:
+        return None
+    if flags & APE_IS_HEADER_FLAG:
+        return KnownTag(start=position, end=position + APE_HEADER_BYTES + tag_bytes)
+    has_header = flags & APE_HAS_HEADER_FLAG != 0
+    tag_end = position + APE_HEADER_BYTES
+    tag_start = tag_end - tag_bytes - (APE_HEADER_BYTES if has_header else 0)
+    if tag_start < 0 or (has_header and not mp3_bytes.startswith(APE_TAG, tag_start)):
+        return None
+    return KnownTag(start=tag_start, end=tag_end)
+
+
+def count_frame_headers(mp3_bytes: bytes, start: int, end: int) -> int:
+    count = 0
+    position = mp3_bytes.find(b"\xff", start, end)
+    while position != -1:
+        if is_countable_frame_header(mp3_bytes, position):
+            count += 1
+        position = mp3_bytes.find(b"\xff", position + 1, end)
+    return count
+
+
+def is_countable_frame_header(mp3_bytes: bytes, position: int) -> bool:
+    if not is_mpeg_audio_header(mp3_bytes, position):
+        return False
+    if (mp3_bytes[position + 1] >> 1) & 0b11 == LAYER_3 or mp3_bytes[position + 2] >> 4 == FREE_BITRATE_INDEX:
+        return True
+    next_position = position + compute_other_layer_frame_bytes(mp3_bytes, position)
+    return next_position == len(mp3_bytes) or is_mpeg_audio_header(mp3_bytes, next_position)
+
+
+def is_mpeg_audio_header(mp3_bytes: bytes, position: int) -> bool:
+    if position + FRAME_HEADER_BYTES > len(mp3_bytes) or mp3_bytes[position] != 0xFF:
+        return False
+    second_byte, third_byte = mp3_bytes[position + 1], mp3_bytes[position + 2]
+    version = (second_byte >> 3) & 0b11
+    layer = (second_byte >> 1) & 0b11
+    if second_byte & 0xE0 != 0xE0 or version == RESERVED_VERSION or layer == RESERVED_LAYER:
+        return False
+    return third_byte >> 4 != BAD_BITRATE_INDEX and (third_byte >> 2) & 0b11 != RESERVED_SAMPLE_RATE_INDEX
+
+
+def compute_other_layer_frame_bytes(mp3_bytes: bytes, position: int) -> int:
+    second_byte, third_byte = mp3_bytes[position + 1], mp3_bytes[position + 2]
+    version = (second_byte >> 3) & 0b11
+    bitrate_index = third_byte >> 4
+    sample_rate = SAMPLE_RATES_BY_VERSION[version][(third_byte >> 2) & 0b11]
+    padding_slots = (third_byte >> 1) & 1
+    is_layer1 = (second_byte >> 1) & 0b11 == LAYER_1
+    kilobits_per_second = (LAYER1_BITRATES_BY_VERSION if is_layer1 else LAYER2_BITRATES_BY_VERSION)[version][bitrate_index]
+    if is_layer1:
+        slots = LAYER1_SAMPLES_PER_FRAME // 8 * kilobits_per_second * 1000 // sample_rate // LAYER1_SLOT_BYTES
+        return (slots + padding_slots) * LAYER1_SLOT_BYTES
+    return LAYER2_SAMPLES_PER_FRAME // 8 * kilobits_per_second * 1000 // sample_rate + padding_slots

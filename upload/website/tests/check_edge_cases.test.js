@@ -54,6 +54,17 @@ describe("Struktur im Detail", () => {
     assert.deepEqual(checkResult.messages, [createMessage("error", "file_too_large", "Noten/Alab - Tuba.pdf", "Größer als 50 MB")]);
   });
 
+  test("MP3 dürfen höchstens 30 MB groß sein, Noten weiter 50 MB", async () => {
+    const checkResult = await runCheck([
+      createPdfEntry("Noten/Alba - Tuba.pdf", { size: 50 * 1024 * 1024 }),
+      createMp3Entry("Playbacks/Alba.mp3", undefined, 30 * 1024 * 1024 + 1),
+      createMp3Entry("Playbacks/Alba - Langsam.mp3", undefined, 30 * 1024 * 1024),
+    ]);
+    assert.deepEqual(filterMessagesByCode(checkResult, "file_too_large"), [
+      createMessage("error", "file_too_large", "Playbacks/Alba.mp3", "Größer als 30 MB"),
+    ]);
+  });
+
   test("Unterordner in Timestamps, Einzaehler und fremden Ordnern unter Playbacks", async () => {
     const checkResult = await runCheck([
       createTextFileEntry("Playbacks/Timestamps/Sub/Alba.txt", ["A 00:00:00 4-4"]),

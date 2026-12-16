@@ -12,7 +12,8 @@ import {
   jumpMarks,
 } from "./content_rules.js";
 
-const maximumFileBytes = 50 * 1024 * 1024; // Größte erlaubte Datei in Bytes
+const maximumFileBytes = 50 * 1024 * 1024; // Größte erlaubte Datei in Bytes, außer MP3
+const maximumAudioFileBytes = 30 * 1024 * 1024; // Größte erlaubte MP3 in Bytes, wie im Storage-Worker
 const suggestionCutoff = 0.6; // Mindestähnlichkeit für Vorschläge zu Stimmen und Varianten
 const levelSuggestionCutoff = 0.75; // Mindestähnlichkeit für Vorschläge zu Leveln
 const defaultLevelName = "normal"; // Level für Noten ohne Level im Namen
@@ -100,8 +101,9 @@ export async function checkSong({
 
   for (const entry of renamedEntries) {
     const pathSegments = entry.path.split("/");
-    if (entry.size > maximumFileBytes) {
-      addError("file_too_large", entry.original, "Größer als 50 MB");
+    const maximumBytes = hasExtension(entry.path, ".mp3") ? maximumAudioFileBytes : maximumFileBytes;
+    if (entry.size > maximumBytes) {
+      addError("file_too_large", entry.original, `Größer als ${maximumBytes / 1024 / 1024} MB`);
     }
     if (pathSegments.length === 1) {
       addError("unexpected_entry", entry.original, "Gehört in „Noten“ oder „Playbacks“");
