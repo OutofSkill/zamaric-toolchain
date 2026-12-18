@@ -11,6 +11,8 @@ const minimumColumnWidth = 280; // Mindestbreite einer Spalte in px
 const maximumColumnWidth = 480; // Höchstbreite einer Spalte in px
 const narrowAddColumnWidth = 56; // Breite des schmalen Zettels „+ Spalte“ in px
 const clickLockAfterDragMilliseconds = 300; // Sperre für Klicks auf Karten nach dem Ziehen
+const wheelPauseMilliseconds = 180; // Pause, nach der eine Scrollbewegung als beendet gilt
+const wheelLineHeight = 16; // Höhe einer Zeile in px, wenn das Mausrad Zeilen meldet
 const cardColors = [ // Wählbare Kartenfarben mit deutschem Namen
   { value: "default", label: "Standard" },
   { value: "red", label: "Rot" },
@@ -33,6 +35,10 @@ let openedMenu = null; // Offenes Spaltenmenü mit Button und Menü-Element
 let signal = null; // AbortSignal der aktuellen Ansicht
 let isCreatingColumn = false; // Anlegemodus für eine neue Spalte
 let lastDragEndTime = 0; // Zeitpunkt des letzten Ziehens in ms
+let lastWheelTime = 0; // Zeitpunkt des letzten Scrollens in ms
+let isWheelSideways = false; // Laufende Scrollbewegung geht seitwärts
+let isWheelSettling = false; // Board gleitet nach dem Scrollen auf eine ganze Spalte
+let wheelTimer = null; // Timer für das Ende der Scrollbewegung
 
 // Aufbau
 
@@ -66,8 +72,14 @@ export async function renderBoard(container, options = {}) {
   resizeObserver.observe(scrollerElement);
   signal?.addEventListener("abort", () => {
     resizeObserver.disconnect();
+    clearTimeout(wheelTimer);
     destroySortables();
     closeMenu();
+  });
+  isWheelSettling = false;
+  container.firstElementChild.addEventListener("wheel", onBoardWheel, { passive: false });
+  scrollerElement.addEventListener("scrollend", () => {
+    if (isWheelSettling) finishWheelSettling();
   });
   document.addEventListener("pointerdown", onDocumentPointerDown, { signal });
   document.addEventListener("keydown", onDocumentKeyDown, { signal });
@@ -92,6 +104,59 @@ function onDocumentKeyDown(event) {
     event.preventDefault();
     closeMenu({ shouldRestoreFocus: true });
   }
+}
+
+// Senkrechtes Scrollen bewegt das Board seitwärts, außer über einer Kartenliste,
+// die selbst scrollt, oder wenn die ganze Seite scrollt (schmale Fenster).
+// Die Richtung gilt bis zur nächsten Pause, auch wenn dabei andere Spalten unter
+// den Zeiger wandern.
+function onBoardWheel(event) {
+  if (event.ctrlKey || event.shiftKey || Math.abs(event.deltaX) >= Math.abs(event.deltaY)) return;
+  const isNewMovement = event.timeStamp - lastWheelTime > wheelPauseMilliseconds;
+  lastWheelTime = event.timeStamp;
+  if (isNewMovement) isWheelSideways = canScrollSideways(event.target);
+  if (!isWheelSideways) return;
+  event.preventDefault();
+  const pixelsPerUnit = [1, wheelLineHeight, scrollerElement.clientWidth][event.deltaMode];
+  const distance = event.deltaY * pixelsPerUnit;
+  // Das Einrasten würde kleine Schritte sofort zurückziehen
+  isWheelSettling = false;
+  scrollerElement.style.scrollSnapType = "none";
+  scrollerElement.scrollBy({ left: distance, behavior: "instant" });
+  clearTimeout(wheelTimer);
+  wheelTimer = setTimeout(() => settleOnColumn(Math.sign(distance)), wheelPauseMilliseconds);
+}
+
+function canScrollSideways(target) {
+  const pageElement = document.scrollingElement;
+  if (pageElement.scrollHeight > pageElement.clientHeight + 1) return false;
+  if (scrollerElement.scrollWidth <= scrollerElement.clientWidth + 1) return false;
+  const cardList = target.closest(".card-list");
+  return !cardList || cardList.scrollHeight <= cardList.clientHeight + 1;
+}
+
+// Gleitet in Scrollrichtung bis zur nächsten ganzen Spalte weiter
+function settleOnColumn(direction) {
+  const currentLeft = scrollerElement.scrollLeft;
+  const maximumLeft = scrollerElement.scrollWidth - scrollerElement.clientWidth;
+  const startEdge = scrollerElement.getBoundingClientRect().left + parseFloat(getComputedStyle(scrollerElement).paddingLeft);
+  const columnOffsets = [...columnsElement.querySelectorAll(".column, .column-new")].map((column) => column.getBoundingClientRect().left - startEdge);
+  const nextOffsets = columnOffsets.filter((offset) => offset * direction > -1);
+  const nextOffset = direction > 0 ? Math.min(...nextOffsets) : Math.max(...nextOffsets);
+  const targetLeft = Math.min(maximumLeft, Math.max(0, currentLeft + nextOffset));
+  if (Math.abs(targetLeft - currentLeft) <= 1) {
+    finishWheelSettling();
+    return;
+  }
+  isWheelSettling = true;
+  scrollerElement.scrollTo({ left: targetLeft, behavior: prefersReducedMotion() ? "instant" : "smooth" });
+  // Für Browser ohne „scrollend“
+  if (!("onscrollend" in window)) wheelTimer = setTimeout(finishWheelSettling, 800);
+}
+
+function finishWheelSettling() {
+  isWheelSettling = false;
+  scrollerElement.style.scrollSnapType = "";
 }
 
 // Spalten so breit, dass im Ruhezustand nur ganze Spalten zu sehen sind. Weniger
