@@ -10,7 +10,7 @@ import logging
 import sys
 
 # Pakete
-from fastapi import BackgroundTasks, Depends, Request, Response
+from fastapi import BackgroundTasks, Depends, Request
 
 # Eigene Dateien
 from file_cleanup import remove_unused_files_in_background
@@ -46,10 +46,10 @@ async def get_song(song_id: int, session: Session = Depends(require_session_and_
 @app.post("/api/upload", status_code=201, dependencies=[Depends(require_own_origin)])
 async def post_upload(
     request: Request, background_tasks: BackgroundTasks, session: Session = Depends(require_session_and_extend)
-) -> Response:
-    await upload_song(request, session)
+) -> dict:
+    release_at = await upload_song(request, session)
     background_tasks.add_task(remove_unused_files_in_background, session)
-    return Response(status_code=201)
+    return {"release_at": release_at}
 
 
 @app.post("/api/update", status_code=201, dependencies=[Depends(require_own_origin)])

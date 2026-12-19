@@ -13,7 +13,7 @@ const svgNamespace = "http://www.w3.org/2000/svg"; // Namespace für SVG-Element
 
 const shortDayFormat = new Intl.DateTimeFormat("de-DE", { day: "2-digit", month: "2-digit", timeZone: "Europe/Berlin" }); // Datumsformat Tag.Monat für die Wochenachse
 const timeFormat = new Intl.DateTimeFormat("de-DE", { hour: "2-digit", minute: "2-digit", timeZone: "Europe/Berlin" }); // Uhrzeitformat der Statusleiste
-const releaseDateFormat = new Intl.DateTimeFormat("de-DE", { weekday: "short", day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit", timeZone: "Europe/Berlin" }); // Format für den Zeitpunkt der nächsten Freigabe
+const releaseDateFormat = new Intl.DateTimeFormat("de-DE", { weekday: "short", day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit", timeZone: "Europe/Berlin" }); // Format für den Zeitpunkt einer Freigabe
 
 const commitTypes = { // Anzeigenamen der Commit-Typen
   feat: "Feature",
@@ -85,7 +85,10 @@ export function renderOverview(container, { signal } = {}) {
     if (markup === shownMarkup) return;
     shownMarkup = markup;
     const focusKey = document.activeElement?.closest?.("[data-focus-key]")?.dataset.focusKey ?? null;
+    const releasesScrollTop = pageBody.querySelector(".ov-releases")?.scrollTop ?? 0;
     pageBody.replaceChildren(...newElements);
+    const releasesList = pageBody.querySelector(".ov-releases");
+    if (releasesList) releasesList.scrollTop = releasesScrollTop;
     if (focusKey) pageBody.querySelector(`[data-focus-key="${focusKey}"]`)?.focus({ preventScroll: true });
   }
 
@@ -305,7 +308,7 @@ function createTiles(overview) {
     { class: "ov-grid" },
     createTile({ key: "content", title: "Inhalt", href: null }, overview.content, createContentBody, formatContentMeta),
     createTile({ key: "storage", title: "Speicher", href: "#database" }, overview.storage, createStorageBody),
-    createTile({ key: "releases", title: "Nächste Freigabe", href: "#database" }, overview.releases, createReleasesBody, formatReleasesMeta),
+    createTile({ key: "releases", title: "Warteliste", href: "#database" }, overview.releases, createReleasesBody, formatReleasesMeta),
     createTile({ key: "repo", title: "Repo", href: "#repo" }, overview.repo, createRepoBody, createRepoMeta),
     createTile({ key: "notifications", title: "Nachrichten", href: "#messages" }, overview.notifications, createNotificationsBody),
   );
@@ -487,26 +490,38 @@ function createSvgElement(tag, attributes = {}, ...children) {
 }
 
 function createReleasesBody(releases) {
-  const nextRelease = releases.next;
-  if (!nextRelease) return createElement("p", { class: "ov-quiet" }, "Nichts wartet");
-  const contentsText = formatReleaseContents(nextRelease);
-  const releaseAt = parseDate(nextRelease.release_at);
+  const pendingReleases = releases.pending;
+  if (!Array.isArray(pendingReleases)) return createElement("p", { class: "muted" }, "Keine Daten");
+  if (!pendingReleases.length) return createElement("p", { class: "ov-quiet" }, "Nichts wartet");
+  return createElement(
+    "ul",
+    { class: "ov-releases", tabindex: "0", "aria-label": "Warteliste", "data-focus-key": "releases-list" },
+    pendingReleases.map(createReleaseItem),
+  );
+}
+
+function createReleaseItem(release) {
+  const contentsText = formatReleaseContents(release);
+  const releaseAt = parseDate(release.release_at);
   const isDue = (releaseAt?.getTime() ?? Infinity) <= Date.now();
   return createElement(
-    "div",
+    "li",
     { class: "ov-release" },
-    createElement("p", { class: "ov-big" }, isDue ? "fällig" : createTimeElement(nextRelease.release_at)),
-    createElement("p", { class: "muted" }, isDue ? "beim nächsten Cron-Lauf" : releaseAt ? `${releaseDateFormat.format(releaseAt)} Uhr` : "–"),
     createElement(
       "p",
       { class: "ov-release-song" },
-      createElement("strong", {}, nextRelease.song_name ?? "Unbekannter Song"),
-      nextRelease.category_name ? createElement("span", { class: "muted" }, ` · ${nextRelease.category_name}`) : null,
+      createElement("strong", {}, release.song_name ?? "Unbekannter Song"),
+      release.category_name ? createElement("span", { class: "muted" }, ` · ${release.category_name}`) : null,
+    ),
+    createElement(
+      "p",
+      { class: "ov-release-time" },
+      isDue ? "fällig, beim nächsten Cron-Lauf" : releaseAt ? createElement("time", { datetime: releaseAt.toISOString() }, `${releaseDateFormat.format(releaseAt)} Uhr`) : "–",
     ),
     createElement(
       "p",
       { class: "ov-release-kind" },
-      createElement("span", { class: `chip ${nextRelease.is_new_song ? "warn" : "muted"}` }, nextRelease.is_new_song ? "Neuer Song" : "Änderung"),
+      createElement("span", { class: `chip ${release.is_new_song ? "warn" : "muted"}` }, release.is_new_song ? "Neuer Song" : "Änderung"),
       contentsText ? createElement("span", { class: "muted" }, contentsText) : null,
     ),
   );
@@ -526,9 +541,9 @@ function createTimeElement(iso) {
   return createElement("time", { datetime: date.toISOString(), title: formatDate(iso) }, describeTime(iso));
 }
 
-/** Gibt die Zahl weiterer wartender Freigaben zurück oder null */
+/** Gibt die Länge der Warteliste als Text zurück oder null, wenn nichts wartet */
 function formatReleasesMeta(releases) {
-  return releases.more ? `+${formatNumber(releases.more)} weitere` : null;
+  return Array.isArray(releases.pending) && releases.pending.length ? formatCount(releases.pending.length, "wartet", "warten") : null;
 }
 
 function createRepoBody(repo) {

@@ -38,6 +38,7 @@ IN_MEMORY_OUTPUT_BYTES = 900 * 1024  # Größe einer umgewandelten Datei, die im
 ON_DISK_OUTPUT_BYTES = 5 * 1024 * 1024  # Größe einer umgewandelten Datei, die auf die Platte wandert
 MAXIMUM_AUDIO_FILE_BYTES = 30 * 1024 * 1024  # Höchstgröße einer MP3, dieselbe wie im Storage-Worker
 MAXIMUM_SHEET_MUSIC_FILE_BYTES = 50 * 1024 * 1024  # Höchstgröße einer Noten-PDF
+RELEASE_AT = "2026-12-24T03:00:00+00:00"  # Freigabe des neuen Songs laut Supabase
 
 
 class ConvertUploadedFileTest(unittest.TestCase):
@@ -202,6 +203,8 @@ class ConversionGateTest(unittest.IsolatedAsyncioTestCase):
         self.conversion_outcomes: list = []  # Geplante Ergebnisse der Umwandlungen in Aufrufreihenfolge, None für CBR
         self.client = mock.MagicMock()  # Supabase-Client, dessen RPC-Aufrufe der Test mitliest
         self.client.rpc.return_value.execute = mock.AsyncMock(return_value=types.SimpleNamespace(data=1))
+        self.read_song_rows = mock.AsyncMock(return_value=types.SimpleNamespace(data=[{"release_at": RELEASE_AT}]))  # Ersatz für die Abfrage der Freigabe
+        self.client.table.return_value.select.return_value.eq.return_value.execute = self.read_song_rows
         self.upload_file = mock.AsyncMock()  # Ersatz für den Upload über den Storage-Worker
         self.enterContext(mock.patch.object(self.upload_module, "get_fresh_client", mock.AsyncMock(return_value=self.client)))
         self.enterContext(mock.patch.object(self.upload_module, "upload_file", self.upload_file))
@@ -287,6 +290,54 @@ class ConversionGateTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(function_name, "record_audio_conversions")
         self.assertEqual([conversion["source_sha256"] for conversion in parameters["conversions"]], [hashlib.sha256(PLAYBACK_CONTENT).hexdigest()])
 
+    async def test_new_song_returns_its_release_date(self):
+        self.conversion_outcomes = [None, None]
+        self.client.rpc.return_value.execute.return_value = types.SimpleNamespace(data=42)
+        self.read_song_rows.return_value = types.SimpleNamespace(data=[{"release_at": RELEASE_AT}])
+        self.assertEqual(await self.store_song(is_update=False), RELEASE_AT)
+        self.client.table.assert_called_once_with("song")
+        self.client.table.return_value.select.return_value.eq.assert_called_once_with("id", 42)
+
+    async def test_unreadable_release_date_keeps_the_upload_successful(self):
+        for outcome in (StubHttpError("timed out"), StubPostgrestApiError("57014", "statement timeout"), types.SimpleNamespace(data=[])):
+            with self.subTest(outcome=type(outcome).__name__):
+                self.conversion_outcomes = [None, None]
+                self.read_song_rows.side_effect = [outcome]
+                self.logger.warning.reset_mock()
+                self.assertIsNone(await self.store_song(is_update=False))
+                self.logger.warning.assert_called_once()
+
+    async def test_session_ending_after_the_import_keeps_the_upload_successful(self):
+        self.conversion_outcomes = [None, None]
+        self.upload_module.get_fresh_client.side_effect = self.get_client_until_import
+        self.assertIsNone(await self.store_song(is_update=False))
+        self.client.rpc.assert_called_once()
+        self.read_song_rows.assert_not_awaited()
+
+    async def test_connection_lost_while_importing_is_reported_as_unclear(self):
+        await self.assert_connection_error(StubHttpError("read timed out"), "database_unclear")
+
+    async def test_answer_without_a_database_code_is_reported_as_unclear(self):
+        for code in (504, "504", "200", None):
+            with self.subTest(code=code):
+                await self.assert_connection_error(StubPostgrestApiError(code, "JSON could not be generated"), "database_unclear")
+
+    async def test_error_from_the_database_is_reported_as_failed(self):
+        for code in ("57014", "P0001", "PGRST003"):
+            with self.subTest(code=code):
+                await self.assert_connection_error(StubPostgrestApiError(code, "statement timeout"), "database_failed")
+
+    async def test_connection_that_never_opened_is_reported_as_failed(self):
+        for error_class in (StubConnectError, StubConnectTimeout, StubPoolTimeout):
+            with self.subTest(error=error_class.__name__):
+                await self.assert_connection_error(error_class("no connection"), "database_failed")
+
+    async def test_hanging_release_date_is_given_up(self):
+        self.enterContext(mock.patch.object(self.upload_module, "RELEASE_DATE_TIMEOUT_SECONDS", 0.01))
+        self.conversion_outcomes = [None, None]
+        self.read_song_rows.side_effect = asyncio.Event().wait
+        self.assertIsNone(await self.store_song(is_update=False))
+
     async def assert_refused(self, *, is_update: bool, status: int, code: str, failed_files: list[tuple[str, str, bool]]) -> None:
         with self.assertRaises(ApiError) as context:
             await self.store_song(is_update=is_update)
@@ -297,7 +348,21 @@ class ConversionGateTest(unittest.IsolatedAsyncioTestCase):
         self.upload_file.assert_not_awaited()
         self.client.rpc.assert_not_called()
 
-    async def store_song(self, *, is_update: bool) -> None:
+    async def get_client_until_import(self, session: object) -> mock.MagicMock:
+        if self.client.rpc.called:
+            raise ApiError(401, "unauthorized")
+        return self.client
+
+    async def assert_connection_error(self, error: Exception, code: str) -> None:
+        self.client.rpc.return_value.execute.side_effect = error
+        for is_update in (False, True):
+            with self.subTest(is_update=is_update):
+                self.conversion_outcomes = [None, None]
+                with self.assertRaises(ApiError) as context:
+                    await self.store_song(is_update=is_update)
+                self.assertEqual((context.exception.status, context.exception.code), (502, code))
+
+    async def store_song(self, *, is_update: bool) -> str | None:
         files_by_path = {
             COUNT_IN_PATH: self.build_upload_file(COUNT_IN_CONTENT),
             PLAYBACK_PATH: self.build_upload_file(PLAYBACK_CONTENT),
@@ -306,7 +371,7 @@ class ConversionGateTest(unittest.IsolatedAsyncioTestCase):
         manifest_model = self.upload_module.UpdateManifest if is_update else self.upload_module.UploadManifest
         manifest = manifest_model.model_validate(build_manifest(is_update=is_update))
         process_files = self.upload_module.update_files if is_update else self.upload_module.import_files
-        await process_files(object(), manifest, files_by_path)
+        return await process_files(object(), manifest, files_by_path)
 
     def build_upload_file(self, content: bytes) -> UploadFile:
         spooled_file = tempfile.SpooledTemporaryFile(max_size=SPOOLED_FILE_BYTES)
@@ -406,10 +471,22 @@ class StubHttpError(Exception):
     pass
 
 
+class StubConnectError(StubHttpError):
+    pass
+
+
+class StubConnectTimeout(StubHttpError):
+    pass
+
+
+class StubPoolTimeout(StubHttpError):
+    pass
+
+
 class StubPostgrestApiError(Exception):
-    def __init__(self, code: str, message: str) -> None:
+    def __init__(self, code: str | int | None, message: str) -> None:
         super().__init__(message)
-        self.code = code  # SQLSTATE von PostgREST
+        self.code = code  # SQLSTATE von PostgREST, bei unlesbarer Antwort der HTTP-Status
         self.message = message  # Fehlermeldung von PostgREST
         self.details = None  # Zusatzangaben von PostgREST, bei diesen Fehlern wie in echt leer
 
@@ -429,7 +506,9 @@ def import_with_stub_modules(module_name: str, folder: Path, stub_modules: dict[
 
 def build_stub_modules() -> dict[str, types.ModuleType]:
     return {
-        "httpx": build_module("httpx", HTTPError=StubHttpError),
+        "httpx": build_module(
+            "httpx", HTTPError=StubHttpError, ConnectError=StubConnectError, ConnectTimeout=StubConnectTimeout, PoolTimeout=StubPoolTimeout
+        ),
         "sessions": build_module("sessions", Session=object, get_fresh_client=None),
         "storage": build_module("storage", AUDIO_BUCKET="audio", SHEET_MUSIC_BUCKET="sheet_music", upload_file=None),
         "supabase": build_module("supabase", PostgrestAPIError=StubPostgrestApiError),

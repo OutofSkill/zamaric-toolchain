@@ -482,26 +482,53 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* ---------- Freigabe ---------- */
+/* ---------- Warteliste ---------- */
 
-.ov-release {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  justify-content: center;
-  gap: 0.2em;
-  min-width: 0;
+/* Scrollt in sich, die Kachel wächst mit einer langen Liste nicht mit */
+.ov-releases {
+  flex: 1 1 0;
+  min-height: 8em;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  list-style: none;
 }
 
-.ov-release .muted {
+.ov-releases:focus-visible {
+  outline: 2px solid var(--brass);
+  outline-offset: 2px;
+}
+
+.ov-release {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 0.25em 0.8em;
+  padding: 0.6em 0.4em 0.6em 0;
+  border-top: 1px solid var(--line);
+}
+
+.ov-release:first-child {
+  padding-top: 0;
+  border-top: 0;
+}
+
+.ov-release .muted,
+.ov-release-time {
   font-size: 0.92em;
 }
 
-.ov-release .ov-release-song {
-  margin-top: 0.55em;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+.ov-release-song {
+  overflow-wrap: anywhere;
+}
+
+.ov-release-time {
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.ov-release .ov-release-kind {
+  grid-column: 1 / -1;
 }
 
 .ov-release-kind {
@@ -697,6 +724,11 @@
 
   .ov-message-text {
     display: none;
+  }
+
+  .ov-releases {
+    flex: none;
+    max-height: 22em;
   }
 
   .ov-ring {

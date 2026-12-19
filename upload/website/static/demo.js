@@ -1,3 +1,6 @@
+// Eigene Dateien
+import { createBerlinDate, findEarliestReleaseDay, releaseHour } from "./releases.js";
+
 const instrumentRows = [ // Instrumente als Paare aus Name und Stimmung
   ["Akkordeon", "C"],
   ["Akkordinstrument", "C"],
@@ -63,6 +66,9 @@ const instrumentParts = parts.flatMap((part) => // Zuordnung Stimme zu Instrumen
     .map((instrument) => ({ part_id: part.id, instrument_id: instrument.id })),
 );
 
+const pendingReleaseAt = createBerlinDate(findEarliestReleaseDay(true), releaseHour).toISOString(); // Freigabe der wartenden Demo-Songs
+const demoSha256 = "0".repeat(64); // Prüfsumme der Demo-Dateien, passt zu keiner echten Datei
+
 export const demoReference = { // Nachschlagedaten des Demo-Modus wie von /api/reference
   categories: [
     { id: 1, name: "Grande Fanfare" },
@@ -86,16 +92,40 @@ export const demoReference = { // Nachschlagedaten des Demo-Modus wie von /api/r
       created_at: "2026-10-20T19:12:00.000000+00:00",
       release_at: "2026-10-22T02:00:00.000000+00:00",
     },
+    {
+      id: 2,
+      category_id: 4,
+      name: "Abendlied",
+      created_at: "2026-12-18T17:40:00.000000+00:00",
+      release_at: pendingReleaseAt,
+    },
   ],
+  pending_releases: [
+    { song_id: 1, song_name: "Tequila", category_name: "Grande Fanfare", release_at: pendingReleaseAt, is_new_song: false, count_ins: 0, playbacks: 1, sheet_music: 2 },
+    { song_id: 2, song_name: "Abendlied", category_name: "Posaunenchor", release_at: pendingReleaseAt, is_new_song: true, count_ins: 2, playbacks: 3, sheet_music: 14 },
+  ],
+  is_release_delay_active: false,
 };
 
-export const demoExistingSong = { // Bestehender Demo-Song für den Änderungsmodus wie von /api/songs/{song_id}
-  song_id: 1,
-  release_at: "2026-10-22T02:00:00.000000+00:00",
-  pending_release_at: null,
-  publisher_name: null,
-  publisher_url: null,
-  count_ins: [],
-  playbacks: [],
-  sheet_music: [],
-};
+export const demoExistingSongs = [ // Bestehende Demo-Songs für den Änderungsmodus wie von /api/songs/{song_id}, passend zur Warteliste
+  {
+    song_id: 1,
+    release_at: "2026-10-22T02:00:00.000000+00:00",
+    pending_release_at: pendingReleaseAt,
+    publisher_name: null,
+    publisher_url: null,
+    count_ins: [],
+    playbacks: [],
+    sheet_music: [],
+  },
+  {
+    song_id: 2,
+    release_at: pendingReleaseAt,
+    pending_release_at: null,
+    publisher_name: null,
+    publisher_url: null,
+    count_ins: ["4-4", "4-4langsamer"].map((name) => ({ name, duration_ms: 4000, sha256: demoSha256 })),
+    playbacks: ["Normal", "langsamer", "ohne Drums"].map((type) => ({ type, duration_ms: 120000, sha256: demoSha256, instrument_mode: "all", instrument_ids: [], letters: [] })),
+    sheet_music: parts.slice(0, 14).map((part) => ({ part_id: part.id, level_id: 1, sha256: demoSha256 })),
+  },
+];

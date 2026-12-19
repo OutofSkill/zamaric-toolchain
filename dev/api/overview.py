@@ -21,9 +21,10 @@ from supabase import AsyncClient, PostgrestAPIError
 
 # Eigene Dateien
 from config import settings
-from database import MAXIMUM_CRON_RUNS, call_rpc, call_rpc_paged, get_now_iso, translate_database_error
+from database import MAXIMUM_CRON_RUNS, call_rpc, get_now_iso, translate_database_error
 from errors import ApiError
 import monitor
+from queries import call_rpc_paged, load_pending_releases
 import repo
 from sessions import Session, get_fresh_client, require_session_without_extending
 from storage import list_all_files
@@ -250,9 +251,8 @@ async def count_rows(client: AsyncClient, table: str, filter_query=None) -> int:
 
 
 async def summarize_releases(client: AsyncClient) -> dict:
-    """Gibt die nächste wartende Freigabe und die Zahl der weiteren zurück"""
-    pending_releases = await call_rpc_paged(client, "pending_releases", ["release_at", "song_id"])
-    return {"next": pending_releases[0] if pending_releases else None, "more": max(0, len(pending_releases) - 1)}
+    """Gibt die ganze Warteliste zurück, nächste Freigabe zuerst"""
+    return {"pending": await load_pending_releases(client)}
 
 
 async def summarize_storage(client: AsyncClient) -> dict:

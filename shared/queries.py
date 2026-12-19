@@ -23,3 +23,20 @@ async def select_all(client: AsyncClient, table: str, columns: str, order_by: li
         rows.extend(page)
         if len(page) < PAGE_SIZE:
             return rows
+
+
+async def call_rpc_paged(client: AsyncClient, function: str, order_by: list[str], parameters: dict | None = None) -> list[dict]:
+    rows = []
+    while True:
+        query = client.rpc(function, parameters or {})
+        for column in order_by:
+            query = query.order(column)
+        page = (await query.range(len(rows), len(rows) + PAGE_SIZE - 1).execute()).data or []
+        rows.extend(page)
+        if len(page) < PAGE_SIZE:
+            return rows
+
+
+async def load_pending_releases(client: AsyncClient) -> list[dict]:
+    """Lädt die Warteliste: neue Songs und Änderungen an freigegebenen, nächste Freigabe zuerst"""
+    return await call_rpc_paged(client, "pending_releases", ["release_at", "song_id"])

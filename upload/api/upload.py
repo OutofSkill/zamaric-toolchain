@@ -12,6 +12,7 @@ import hashlib
 import logging
 import os
 from pathlib import Path
+import re
 import shutil
 import tempfile
 import uuid
@@ -46,6 +47,7 @@ STATUS_BY_DATABASE_ERROR = {  # HTTP-Status je Fehler von import_song und update
     "invalid_manifest": 422,
     "forbidden": 403,
 }
+DATABASE_ERROR_CODE_PATTERN = re.compile(r"[0-9A-Z]{5}|PGRST.+")  # Fehlercodes, die Postgres (SQLSTATE) und PostgREST selbst melden
 
 PATH_LIST_ADAPTER = TypeAdapter(list[str])  # Prüfer für das Textfeld paths
 SOURCE_FILE_NAME = "source.mp3"  # Name der hochgeladenen MP3 im Arbeitsordner der Umwandlung
@@ -54,17 +56,18 @@ UNEXPECTED_CONVERSION_REASON = "unexpected"  # Grund für Ausnahmen außerhalb d
 TECHNICAL_CONVERSION_REASONS = frozenset({"ffmpeg_failed", "ffmpeg_timeout", "cancelled", UNEXPECTED_CONVERSION_REASON})  # Gründe, bei denen nicht die Datei schuld ist
 RECORD_ATTEMPT_COUNT = 2  # Anzahl der Versuche, die Umwandlungen in audio_conversion einzutragen
 RECORD_RETRY_DELAY_SECONDS = 2  # Wartezeit vor dem nächsten Eintragsversuch, damit kurze Aussetzer vorbei sind
+RELEASE_DATE_TIMEOUT_SECONDS = 10  # Höchstdauer beim Lesen der Freigabe eines neuen Songs
 
 
 # Neuer Song
 
-async def upload_song(request: Request, session: Session) -> None:
-    """Nimmt einen neuen Song entgegen
+async def upload_song(request: Request, session: Session) -> str | None:
+    """Nimmt einen neuen Song entgegen und gibt seine Freigabe zurück, None, wenn sie sich nicht lesen ließ
     Schritt 1 (Session prüfen) hat FastAPI schon über require_session_and_extend erledigt"""
-    await receive_form(request, UploadManifest, lambda manifest, files_by_path: import_files(session, manifest, files_by_path))
+    return await receive_form(request, UploadManifest, lambda manifest, files_by_path: import_files(session, manifest, files_by_path))
 
 
-async def import_files(session: Session, manifest: UploadManifest, files_by_path: dict[str, UploadFile]) -> None:
+async def import_files(session: Session, manifest: UploadManifest, files_by_path: dict[str, UploadFile]) -> str | None:
     duration_by_path = measure_files(manifest, files_by_path)
     sha256_by_path = {path: compute_sha256(file) for path, file in files_by_path.items()}
     source_sha256_by_path = await convert_variable_bitrate_files(manifest, files_by_path, duration_by_path, sha256_by_path)
@@ -82,6 +85,18 @@ async def import_files(session: Session, manifest: UploadManifest, files_by_path
     song_id = await call_database(session, "import_song", payload)
     logger.info("Song %r hochgeladen (ID %s, %d Dateien)", manifest.song_name, song_id, len(stored_name_by_path))
     await record_audio_conversions(session, stored_name_by_path, source_sha256_by_path)
+    return await load_release_at(session, song_id)
+
+
+async def load_release_at(session: Session, song_id: int) -> str | None:
+    try:
+        async with asyncio.timeout(RELEASE_DATE_TIMEOUT_SECONDS):
+            client = await get_fresh_client(session)
+            rows = (await client.table("song").select("release_at").eq("id", song_id).execute()).data
+        return rows[0]["release_at"]
+    except Exception as error:
+        logger.warning("Freigabe von Song ID %s nicht gelesen (%s)", song_id, describe_database_error(error))
+        return None
 
 
 # Änderung
@@ -386,12 +401,14 @@ async def call_database(session: Session, function_name: str, payload: dict):
         response = await client.rpc(function_name, {"payload": payload}).execute()
     except PostgrestAPIError as error:
         http_status = STATUS_BY_DATABASE_ERROR.get(error.message)
-        detail = f"{error.message}: {error.details}"
         if http_status is None:
-            raise ApiError(502, "database_failed", detail) from None
-        raise ApiError(http_status, error.message, detail) from None
+            has_database_answered = DATABASE_ERROR_CODE_PATTERN.fullmatch(str(error.code)) is not None
+            raise ApiError(502, "database_failed" if has_database_answered else "database_unclear", describe_database_error(error)) from None
+        raise ApiError(http_status, error.message, f"{error.message}: {error.details}") from None
+    except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as error:
+        raise ApiError(502, "database_failed", describe_database_error(error)) from None
     except httpx.HTTPError as error:
-        raise ApiError(502, "database_failed", str(error)) from None
+        raise ApiError(502, "database_unclear", describe_database_error(error)) from None
     return response.data
 
 

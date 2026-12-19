@@ -43,7 +43,7 @@ const mp3ConversionFailureReasons = { // Gründe, warum eine MP3 VBR bleibt, als
   rehearsal_mark_beyond_end: "Buchstabe hinter dem Ende",
   invalid_conversion: "von der DB abgelehnt",
 };
-const unusedFilesHint = "Nur Upload-Tool-Dateien, älter als 1 Std."; // Tooltip zu den unbenutzten Dateien
+const unusedFilesHint = "Nur Upload-Tool-Dateien, älter als 1 Std. Ersetzte Dateien erst 24 Std. nach dem Ersetzen."; // Tooltip zu den unbenutzten Dateien
 const latencyRefreshMilliseconds = 60 * 1000; // Abstand zum Neuladen der Antwortzeiten
 const ciRefreshMilliseconds = 60 * 1000; // Abstand zum Nachsehen, solange ein CI-Lauf nicht fertig ist
 const commitPageSize = 50; // Commits pro nachgeladener Seite

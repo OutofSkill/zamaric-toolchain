@@ -18,7 +18,7 @@ from supabase import AsyncClient, PostgrestAPIError
 # Eigene Dateien
 from errors import ApiError
 from file_cleanup import remove_unused_files
-from queries import PAGE_SIZE, select_all
+from queries import call_rpc_paged, load_pending_releases, select_all
 import sessions
 from sessions import Session, get_fresh_client, require_session_and_extend, require_session_without_extending
 from sha256_backfill import FILE_TABLES, backfill_sha256, filter_missing_sha256
@@ -50,23 +50,6 @@ def translate_database_error(error: Exception) -> ApiError:
         if error.message == "not_found" or error.code == "23503":
             return ApiError(404, "not_found", str(error))
     return ApiError(502, "database_failed", str(error))
-
-
-async def call_rpc_paged(client: AsyncClient, function: str, order_by: list[str], parameters: dict | None = None) -> list[dict]:
-    """Ruft eine RPC-Funktion auf und liest ihr Ergebnis Seite für Seite
-
-    Supabase liefert auch hier höchstens 1000 Zeilen pro Abfrage. Die feste
-    Sortierung sorgt dafür, dass beim Blättern keine Zeile doppelt kommt oder fehlt.
-    """
-    rows = []
-    while True:
-        query = client.rpc(function, parameters or {})
-        for column in order_by:
-            query = query.order(column)
-        page = (await query.range(len(rows), len(rows) + PAGE_SIZE - 1).execute()).data or []
-        rows.extend(page)
-        if len(page) < PAGE_SIZE:
-            return rows
 
 
 async def call_rpc(client: AsyncClient, function: str, parameters: dict | None = None) -> list[dict]:
@@ -220,7 +203,7 @@ async def get_storage(session: Session = Depends(require_session_and_extend)) ->
 async def get_releases(session: Session = Depends(require_session_and_extend)) -> dict:
     client = await get_fresh_client(session)
     try:
-        pending = await call_rpc_paged(client, "pending_releases", ["release_at", "song_id"])
+        pending = await load_pending_releases(client)
     except (PostgrestAPIError, httpx.HTTPError) as error:
         raise translate_database_error(error) from None
     return {"pending": pending}

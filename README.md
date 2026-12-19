@@ -97,9 +97,10 @@ upload/
 │   └── Dockerfile                installiert ffmpeg, kopiert zusätzlich shared/*.py dazu
 ├── website/                      Container 1 (nginx)
 │   ├── static/                   die Website
+│   │   ├── releases.js           Freigabezeiten und Texte der Warteliste (rein, ohne DOM)
 │   │   ├── content_rules.js      Symlink auf shared/content_rules.js (für ?demo lokal und die Tests)
 │   │   └── vendor/sha256.min.js  js-sha256 1.0.0 (MIT), Prüfsummen im Browser
-│   ├── tests/                    Tests für check.js und shared/content_rules.js (node --test)
+│   ├── tests/                    Tests für check.js, releases.js und shared/content_rules.js (node --test)
 │   ├── nginx.conf
 │   ├── security_headers.conf
 │   ├── .dockerignore             hält Symlink, Tests und static/.claude aus dem Build-Kontext
@@ -119,12 +120,12 @@ upload/
 | `web.py` | `create_app()`: FastAPI ohne `/docs`, alle Fehler-Handler, `require_own_origin`, `POST /api/login`, `POST /api/logout`, `GET /api/session`. Optional `on_login`: läuft nach jedem erfolgreichen Login (Entwicklerseite: `monitor.save_samples`, Upload-Tool: keiner) |
 | `sessions.py` | Login, Sessions, Login-Sperre, Token-Erneuerung (`get_fresh_client`), `extend_session` für lange Hintergrund-Durchgänge. Liest `config.settings` des jeweiligen Tools |
 | `errors.py` | `ApiError`: Fehler mit festem Code für den Browser, dazu auf Wunsch feste Zusatzfelder (`response_fields`, z. B. die Liste der nicht umwandelbaren MP3 mit Pfad und Grund); `detail` geht nur ins Log, `error` lässt sich durch kein Zusatzfeld überschreiben |
-| `queries.py` | `select_all`: alle Zeilen einer Tabelle seitenweise |
+| `queries.py` | `select_all`: alle Zeilen einer Tabelle seitenweise, `call_rpc_paged`: dasselbe für eine RPC-Funktion, `load_pending_releases`: Warteliste aus `pending_releases()`, nächste Freigabe zuerst |
 | `storage.py` | Zugriff auf R2 über den Storage-Worker (`STORAGE_URL`) mit dem Token der Session: `upload_file` (mit SHA-256), `download_file`, `stream_file` (liest gestückelt, nie ganz im Speicher; Aufrufer schließen ihn mit `contextlib.aclosing`), `list_files`, `list_all_files` (beide Buckets), `delete_files`. Worker-Antwort `401` → `unauthorized`, `403` → `forbidden`, `413`/`422` mit lesbarem Text (`{ "error": "<Text>" }`, höchstens 200 Zeichen, z. B. „MP3 mit variabler Bitrate“, „Ungültige MP3-Datei“, „Datei zu groß“) → `storage_rejected` mit demselben Status und dem Text als `message`, sonst `storage_failed` (bei `404` als `StoredFileMissing`, nach außen gleich). Hoch- und Herunterladen warten höchstens 300 s, alles andere 30 s, jeweils pro Verbindungsaufbau und Lesevorgang |
 | `sha256_backfill.py` | `backfill_sha256`: Prüfsumme einer Datei nachtragen, `filter_missing_sha256`, Bucket je Tabelle |
 | `file_cleanup.py` | `remove_unused_files`: Dateiliste aus R2, `unused_files(files)` wählt die unbenutzten, der Worker löscht sie und prüft dabei selbst noch einmal. Auch als Hintergrund-Variante, die nur loggt |
 
-`shared/tests/` testet `mp3_bitrate_scan.py` mit künstlich gebauten Frames (CBR, VBR mit und ohne Kopf, Info/VBRI, alle vier Side-Info-Längen, Tags vorn und hinten, Müll vor dem ersten Frame und mitten in der Datei, Frames anderer Version oder Abtastrate in der Mitte, leere und kaputte Dateien, LAME-Tag bei allen Xing-Flags) und `mp3_conversion.py` (Gapless-Fälle, ffmpeg-Argumente, Abweichungsmessung und Versatzprüfung, Wahl der lautesten Fenster, iTunSMPB aus Hand-gebauten ID3-Bytes, ganze Umwandlung samt Fehlerfällen, Zeitgrenze und Abbruch). Statt ffmpeg läuft dort `fake_ffmpeg.py`: Es schreibt beim Kodieren 320-kbit/s-Frames, die ihre Frame-Nummer tragen, legt die Roh-Samples in `<datei>.raw` daneben ab und hängt wie LAME beim Leeren seines Puffers einen Frame mehr ans Ende. Beim Dekodieren gibt es nur die Roh-Samples der Frames aus, die noch in der Datei stehen (ohne `+skip_manual` gekürzt um Delay und Padding aus dem LAME-Tag, wie ffmpeg). `test_mp3_conversion_batch.py` prüft die Fehlerzähler von `dev/api/mp3_conversion_batch.py` (Abbruch nach 5 Download- bzw. Upload-Fehlern in Folge, getrennt gezählt, 404 zählt nicht), `test_upload.py` das Ersetzen der hochgeladenen Datei in `upload/api/upload.py` (volle Platte beim Kopieren, umgewandelte Datei im Speicher und auf der Platte) und die Sperre für VBR-MP3, die sich nicht umwandeln lassen (`422`/`503` mit allen gescheiterten Dateien, ohne Upload und ohne DB-Aufruf). Beide laden ihr Modul mit Ersatz für httpx, Supabase, Sessions und Storage. `test_web.py` prüft die Fehlerantwort von `shared/web.py` mit Zusatzfeldern (Ersatz für `config` und Sessions), `test_storage.py` die Übersetzung der Worker-Antworten in `shared/storage.py` (Text bei `413`/`422`, sonst die festen Codes). Braucht Python mit `mutagen` und `fastapi` (bringt `starlette` und `pydantic` mit), kein ffmpeg, und landet nicht im Image (die Dockerfiles kopieren nur die `*.py` direkt in `shared/` und im Tool-Ordner). Im Repo-Ordner:
+`shared/tests/` testet `mp3_bitrate_scan.py` mit künstlich gebauten Frames (CBR, VBR mit und ohne Kopf, Info/VBRI, alle vier Side-Info-Längen, Tags vorn und hinten, Müll vor dem ersten Frame und mitten in der Datei, Frames anderer Version oder Abtastrate in der Mitte, leere und kaputte Dateien, LAME-Tag bei allen Xing-Flags) und `mp3_conversion.py` (Gapless-Fälle, ffmpeg-Argumente, Abweichungsmessung und Versatzprüfung, Wahl der lautesten Fenster, iTunSMPB aus Hand-gebauten ID3-Bytes, ganze Umwandlung samt Fehlerfällen, Zeitgrenze und Abbruch). Statt ffmpeg läuft dort `fake_ffmpeg.py`: Es schreibt beim Kodieren 320-kbit/s-Frames, die ihre Frame-Nummer tragen, legt die Roh-Samples in `<datei>.raw` daneben ab und hängt wie LAME beim Leeren seines Puffers einen Frame mehr ans Ende. Beim Dekodieren gibt es nur die Roh-Samples der Frames aus, die noch in der Datei stehen (ohne `+skip_manual` gekürzt um Delay und Padding aus dem LAME-Tag, wie ffmpeg). `test_mp3_conversion_batch.py` prüft die Fehlerzähler von `dev/api/mp3_conversion_batch.py` (Abbruch nach 5 Download- bzw. Upload-Fehlern in Folge, getrennt gezählt, 404 zählt nicht), `test_upload.py` das Ersetzen der hochgeladenen Datei in `upload/api/upload.py` (volle Platte beim Kopieren, umgewandelte Datei im Speicher und auf der Platte) und die Sperre für VBR-MP3, die sich nicht umwandeln lassen (`422`/`503` mit allen gescheiterten Dateien, ohne Upload und ohne DB-Aufruf), dazu die Freigabe in der Antwort auf einen neuen Song. Beide laden ihr Modul mit Ersatz für httpx, Supabase, Sessions und Storage. `test_web.py` prüft die Fehlerantwort von `shared/web.py` mit Zusatzfeldern (Ersatz für `config` und Sessions), `test_storage.py` die Übersetzung der Worker-Antworten in `shared/storage.py` (Text bei `413`/`422`, sonst die festen Codes). `test_pending_releases.py` prüft Warteliste und Schalter der Wartezeit in `upload/api/reference.py` und `dev/api/overview.py`, `test_board.py` die Prioritäten in `dev/api/board.py` gegen echte SQLite-Dateien (Umwandlung der früheren Farben samt Sicherung, alte Werte aus offenen Tabs, Teiländerungen). Braucht Python mit `mutagen` und `fastapi` (bringt `starlette` und `pydantic` mit), kein ffmpeg, und landet nicht im Image (die Dockerfiles kopieren nur die `*.py` direkt in `shared/` und im Tool-Ordner). Im Repo-Ordner:
 
 ```bash
 python3 -m unittest discover -s shared/tests -t shared
@@ -178,6 +179,8 @@ Auf dem Pi (64 Bit, Docker mit Compose-Plugin ≥ 2.17 wegen `additional_context
 4. Logs: `docker compose logs -f api` (Container 2), `website` oder `netbird`. Startet `website` nicht, steht ein Fehler in der nginx-Konfiguration im Log.
 
 Nach einem `git pull` mit Änderungen an der Website oder an Container 2 wieder `docker compose up -d --build`.
+
+Das Upload-Tool braucht die Migration `20261219120000_release_delay_switch` aus `zamaric-backend`. Ohne sie antwortet `/api/reference` mit `502` und die Seite meldet „Server nicht erreichbar“. Deshalb zuerst die Migration ausführen, direkt danach die Container neu bauen und dazwischen nichts hochladen.
 
 ### Sessions
 
@@ -287,7 +290,20 @@ Antwort `200`:
       "created_at": "2026-10-29T20:14:33.123456+00:00",
       "release_at": "2026-10-31T03:00:00+00:00"
     }
-  ]
+  ],
+  "pending_releases": [
+    {
+      "song_id": 5,
+      "song_name": "APT",
+      "category_name": "Grande Fanfare",
+      "release_at": "2026-11-03T03:00:00+00:00",
+      "is_new_song": false,
+      "count_ins": 0,
+      "playbacks": 1,
+      "sheet_music": 2
+    }
+  ],
+  "is_release_delay_active": true
 }
 ```
 
@@ -296,6 +312,9 @@ Antwort `200`:
 - `parts` sind die Stimmen, für die es Noten gibt. Gegen sie werden die Noten-Dateinamen geprüft.
 - `instrument_parts` ist der Inhalt der View `instrument_part`: wer welche Stimme sieht, feste Zuordnungen und Stimmungsregel zusammen. Die Website zeigt damit bei jeder Note, wer sie in der App sieht.
 - `songs` enthält alle Songs, wartend und freigegeben, mit ID, Kategorie, Namen und den Zeitpunkten aus `song`. Die Website prüft damit, ob es einen Song schon gibt (dann bietet sie das Aktualisieren an), und zeigt auf der ersten Seite die letzten 5 Uploads mit ihrer Freigabe. „Alle Songs anzeigen“ klappt darunter alle Songs auf, nach Kategorien unterteilt und darin alphabetisch, mit Suche im Song-Namen (ohne Rücksicht auf Groß-/Kleinschreibung und Akzente) und Auswahl einer Kategorie.
+- `pending_releases` ist die Warteliste aus `pending_releases()`: neue Songs und Änderungen an freigegebenen Songs, nächste Freigabe zuerst. Die erste Seite zeigt sie in der Karte „Warteliste“. Scheitert das Neuladen, steht dort „Stand nicht aktualisiert“ mit „Erneut laden“. Ob ein Song noch wartet, liest die Website nur aus dieser Liste, nicht aus der Uhr des Browsers.
+- `is_release_delay_active`: ob die Wartezeit gilt (README von `zamaric-database` → „Schalter für die Wartezeit“). Bei `false` gibt „Frühestmöglich“ sofort frei, die Website passt ihre Texte daran an. Der Schalter wirkt ohne Neubau, beim nächsten Laden der Nachschlagedaten.
+- Braucht die Migration `20261219120000_release_delay_switch`, ohne sie kommt `502`.
 
 #### POST /api/upload
 
@@ -344,7 +363,7 @@ Die Website schickt den geprüften Song mit den Angaben des Partners. Container 
 - Enthält der `type` als einen seiner Teile (zwischen ` - `) einen Instrumentennamen, stellt die Website `only` mit allen Instrumenten dieses Namens ein (z. B. `Trompete - lauter` → Trompete in B und in C). Der Partner kann das ändern.
 - `letters[].count_in` verweist über `name` auf einen Eintrag in `count_ins`.
 - `letters` darf leer sein, wenn der Partner ein Playback ohne `.txt` bestätigt hat.
-- `release_at` ist optional: `null` = frühestmögliche Freigabe, sonst ISO-Zeitpunkt (gewählter Tag, 04:00 Europe/Berlin). Freigegeben wird frühestens 24 h nach dem Upload um 4 Uhr, und nicht vor `release_at`.
+- `release_at` ist optional: `null` = frühestmögliche Freigabe, sonst ISO-Zeitpunkt (gewählter Tag, 04:00 Europe/Berlin). Freigegeben wird frühestens 24 h nach dem Upload um 4 Uhr, und nicht vor `release_at`. Ist die Wartezeit aus (`is_release_delay_active` = `false`), gibt `null` sofort frei, ein gewählter Tag gilt weiter.
 - `publisher_name` und `publisher_url` sind unabhängig voneinander freiwillig (`null` = keine Angabe), mit oder ohne Noten. Die Website trägt sie auf der Seite „Noten“ in der Karte „Verlagsnoten“ ein. Den Link bringt sie mit `new URL()` in die Standardform: `https://` wird ergänzt, wenn es fehlt, eine Domain mit Umlauten wird zur `xn--`-Schreibweise. Die Domain zeigt sie an, damit eine Fake-Domain auffällt.
 - Es werden nur die Dateien mitgeschickt, die im Manifest stehen.
 
@@ -366,22 +385,22 @@ Die Website schickt den geprüften Song mit den Angaben des Partners. Container 
 5. `duration_ms` jeder MP3 mit `mutagen` neu messen und den Wert aus dem Manifest ersetzen. Danach prüfen, dass kein `letters[].position_ms` hinter der gemessenen Länge liegt (`422`). Von jeder Datei die SHA-256-Prüfsumme rechnen.
 5a. VBR-MP3 (Playbacks und Einzähler) nacheinander mit `shared/mp3_conversion.py` in CBR 320 umwandeln (siehe [MP3-Umwandlung](#mp3-umwandlung)). Klappt es, ersetzt die neue Datei das Original samt Prüfsumme und Länge, die Prüfsumme des Originals merkt sich Container 2. CBR-Dateien bleiben, wie sie sind. Scheitert eine Umwandlung, versucht Container 2 trotzdem alle übrigen VBR-MP3 der Anfrage und lehnt dann die ganze Anfrage mit einer Liste aller gescheiterten Dateien ab, bevor etwas in einem Bucket oder in der DB landet; eine VBR-MP3 kommt so nie in den Bucket, schon umgewandelte Dateien der Anfrage verfallen mit ihr. Jeder Eintrag in `files` hat `path`, `reason` und `is_technical`. Technisch sind `ffmpeg_failed`, `ffmpeg_timeout`, `cancelled` und `unexpected` (Ausnahme außerhalb der Umwandlung, etwa volle Platte beim Kopieren); alle anderen Gründe liegen an der Datei, auch `invalid_mp3` und `converted_too_large` (umgewandelte Datei größer als `MAXIMUM_AUDIO_FILE_BYTES`, dieselbe Grenze von 30 MB wie für hochgeladene MP3). Liegt jeder Fehler an der Datei, antwortet er `422 unconvertible_mp3`, ist mindestens einer technisch, `503 conversion_failed`. Die Website listet jede Datei mit Grund auf, bei Gründen der Datei mit dem Hinweis, sie als MP3 mit konstanter Bitrate (CBR) zu exportieren (bei `converted_too_large` „Bitte kürzer exportieren.“, bei `invalid_mp3` „Bitte neu exportieren.“ und, wenn alle Dateien so scheitern, der Überschrift „keine gültige MP3-Datei“), bei technischen mit „Später erneut versuchen.“. Die genauen Gründe stehen im Log. Weil das bei vielen Dateien dauert, wartet Container 1 bis zu 30 Minuten auf die Antwort (`proxy_read_timeout 1800s` in `nginx.conf`; `proxy_send_timeout` bleibt bei 600 s, das Formular ist dann längst gelesen).
 6. Dateien über den Storage-Worker hochladen: MP3 (Playbacks und Einzähler) in den Bucket `audio` als `<uuid>.mp3`, PDF in den Bucket `sheet_music` als `<uuid>.pdf`, jeweils mit der Prüfsumme aus Schritt 5. R2 lehnt eine Datei ab, die unterwegs verändert wurde. Den Content-Type setzt der Worker fest auf `audio/mpeg` bzw. `application/pdf`, nie den aus der Anfrage. Der `path` aus dem Manifest dient nur der Zuordnung und taucht im Bucket nicht auf.
-7. `import_song` (siehe README von `zamaric-database` → „`import_song`“) mit dem Manifest aufrufen, `path` jeweils durch den Dateinamen im Bucket ersetzt (`<uuid>.mp3`, ohne Bucket-Namen), dazu `sha256` je Datei. Die zurückgegebene Song-ID schreibt Container 2 nur ins Log. Fehler übersetzt er so: `song_exists` → `409`, `invalid_manifest` → `422`, `forbidden` → `403`, alles andere → `502` mit `database_failed`.
+7. `import_song` (siehe README von `zamaric-database` → „`import_song`“) mit dem Manifest aufrufen, `path` jeweils durch den Dateinamen im Bucket ersetzt (`<uuid>.mp3`, ohne Bucket-Namen), dazu `sha256` je Datei. Die zurückgegebene Song-ID schreibt Container 2 nur ins Log. Fehler übersetzt er so: `song_exists` → `409`, `invalid_manifest` → `422`, `forbidden` → `403`, Verbindung nach dem Absenden abgebrochen oder Antwort ohne Fehlercode von Postgres oder PostgREST (z. B. `504` vom Gateway davor) → `502` mit `database_unclear` (der Song kann schon eingetragen sein, die Website bittet, erst nachzusehen), alles andere → `502` mit `database_failed`.
 7a. Für jede umgewandelte Datei `record_audio_conversions` (siehe README von `zamaric-backend`) mit Dateiname im Bucket und Prüfsumme des Originals aufrufen. Scheitert der Aufruf, folgt nach 2 s ein zweiter (schon eingetragene Pfade überspringt die Funktion). Der Grund steht nur im Log (Code, Meldung und Details von PostgREST bzw. der httpx-Fehler; bei „nur teilweise eingetragen“ mit Versuchsnummer), der Upload scheitert daran nie.
 8. Scheitert Schritt 6 oder 7, bleiben schon hochgeladene Dateien liegen. Sie sind unsichtbar, und das Aufräumen nach dem nächsten Upload löscht sie.
-9. Nach der Antwort holt Container 2 im Hintergrund die Dateiliste aus R2, lässt `unused_files(files)` die unbenutzten wählen und löscht sie über den Worker, höchstens 100 pro Aufruf. Ein Fehler steht nur im Log.
+9. Nach der Antwort holt Container 2 im Hintergrund die Dateiliste aus R2, lässt `unused_files(files)` die unbenutzten wählen und löscht sie über den Worker, höchstens 100 pro Aufruf. Ersetzte Dateien gelten erst 24 Stunden nach dem Ersetzen als unbenutzt (siehe README von `zamaric-backend` → „Ersetzte Dateien“), danach löscht sie das Aufräumen nach dem nächsten Upload. Ein Fehler steht nur im Log.
 
-**Antwort:** nur Status, nie Daten aus der DB.
+**Antwort:** Aus der DB kommt nur die Freigabe des neuen Songs. Ließ sie sich nach dem Eintragen nicht lesen (höchstens 10 s), ist sie `null`, der Upload gilt trotzdem als gelungen. Die Website nimmt dann den gewählten Tag.
 
 | Status | Body |
 |---|---|
-| `201` | leer |
+| `201` | `{ "release_at": "2026-12-21T03:00:00+00:00" }` oder `{ "release_at": null }` |
 | `401` | `{ "error": "unauthorized" }` |
 | `403` | `{ "error": "forbidden" }` |
 | `409` | `{ "error": "song_exists" }` |
 | `413` | `{ "error": "too_large" }`; `{ "error": "storage_rejected", "message": "<Text des Storage-Workers>" }` |
 | `422` | `{ "error": "invalid_manifest" }`, `"missing_file"`, `"unexpected_file"` oder `"invalid_file_content"`; `{ "error": "unconvertible_mp3", "files": [{ "path": "<Pfad aus dem Manifest>", "reason": "<Grund aus mp3_conversion.py>", "is_technical": false }, …] }`; `{ "error": "storage_rejected", "message": "<Text des Storage-Workers>" }` (Website: „Der Speicher hat eine Datei abgelehnt: <Text>.“) |
-| `502` | `{ "error": "storage_failed" }` oder `"database_failed"` |
+| `502` | `{ "error": "storage_failed" }`, `"database_failed"` oder `"database_unclear"` |
 | `503` | `{ "error": "conversion_failed", "files": [ … ] }` wie bei `422`, mindestens ein Eintrag mit `"is_technical": true` |
 
 #### GET /api/songs/{song_id}
@@ -463,7 +482,7 @@ Fehler wie bei `POST /api/upload`, ohne `409`.
 2. Die Website lädt den Stand über `GET /api/songs/{id}`, belegt Verlag, Link und die Sichtbarkeit der vorhandenen Playbacks damit vor und rechnet die Prüfsummen der Dateien im Ordner.
 3. Jede Datei bekommt eine Markierung: **neu**, **geändert** (mit Grund: PDF, MP3, Buchstaben, Sichtbar für, Schreibweise) oder **unverändert**. Was in der DB steht, aber nicht im Ordner, listet die Website unter „… nicht im Ordner, bleiben unverändert“. Gelöscht wird nichts.
 4. Hochgeladen werden nur neue und geänderte Dateien. Ohne jede Änderung lässt sich nichts hochladen.
-5. Freigabe wie bei neuen Songs (frühestmöglich oder an einem bestimmten Tag). Wartet der Song selbst noch, entfällt die Auswahl, weil Änderungen dann sofort gelten. Ändern sich dabei Noten, Playbacks oder Einzähler, rückt seine Freigabe auf den ersten 4-Uhr-Termin mindestens 24 Stunden nach der Änderung, ein späterer Termin bleibt.
+5. Freigabe wie bei neuen Songs (frühestmöglich oder an einem bestimmten Tag). Wartet der Song selbst noch, entfällt die Auswahl, weil Änderungen dann sofort gelten. Ändern sich dabei Noten, Playbacks oder Einzähler, rückt seine Freigabe auf den ersten 4-Uhr-Termin mindestens 24 Stunden nach der Änderung, ein späterer Termin bleibt. Ist die Wartezeit aus, rückt nichts.
 
 ### Song-Ordner
 
@@ -591,7 +610,7 @@ Zu manchen Meldungen schlägt die Prüfung einen korrigierten Dateinamen vor, nu
 
 #### Tests
 
-`upload/website/tests/` hält das Verhalten von `check.js` fest: Meldungen mit Code, Schwere, Pfad, Zeile und Text sowie das Ergebnis für einen sauberen Ordner. Die reinen Funktionen aus `shared/content_rules.js` testet `content_rules.test.js` zusätzlich direkt. Die Eingaben sind nachgebaut (Dateien, Nachschlagedaten, `inspector` mit festen MP3-Längen, PDF-Ergebnissen und TXT-Inhalten). Der Ordner liegt bewusst außerhalb von `static/`, damit er nicht im nginx-Image landet. Braucht nur Node, keine Pakete. Im Repo-Ordner:
+`upload/website/tests/` hält das Verhalten von `check.js` fest: Meldungen mit Code, Schwere, Pfad, Zeile und Text sowie das Ergebnis für einen sauberen Ordner. Die reinen Funktionen aus `shared/content_rules.js` testet `content_rules.test.js` zusätzlich direkt, `releases.test.js` die Freigabezeiten und Texte aus `releases.js` mit und ohne Wartezeit. Die Eingaben sind nachgebaut (Dateien, Nachschlagedaten, `inspector` mit festen MP3-Längen, PDF-Ergebnissen und TXT-Inhalten). Der Ordner liegt bewusst außerhalb von `static/`, damit er nicht im nginx-Image landet. Braucht nur Node, keine Pakete. Im Repo-Ordner:
 
 ```bash
 node --test upload/website/tests/
@@ -685,6 +704,7 @@ dev/
 │   │   ├── app.js                Gerüst: Navigation, Hash-Router, Login, request(), Markdown, Dialoge
 │   │   ├── overview.js           Übersicht (Startbereich)
 │   │   ├── board.js              Board
+│   │   ├── board_priorities.js   Prioritäten und Ansichten des Boards (rein, ohne DOM)
 │   │   ├── views.js              Repo, Datenbank (Panel „Prüfungen“), Nachrichten, Server
 │   │   ├── content_checks.js     Inhaltsprüfung: wertet content_snapshot() mit content_rules.js aus, Schlüssel der Funde (rein, ohne DOM)
 │   │   ├── demo.js               Beispieldaten für ?demo
@@ -698,7 +718,7 @@ dev/
 │   │       ├── marked.esm.js     marked 15.0.12 (MIT), Markdown → HTML
 │   │       ├── purify.es.js      DOMPurify 3.2.6 (Apache-2.0 / MPL-2.0), HTML bereinigen
 │   │       └── sha256.min.js     js-sha256 1.0.0 (MIT), Schlüssel der Funde (Kopie aus dem Upload-Tool)
-│   ├── tests/                    Tests für content_checks.js (node --test)
+│   ├── tests/                    Tests für content_checks.js und board_priorities.js (node --test)
 │   ├── nginx.conf
 │   ├── security_headers.conf
 │   ├── .dockerignore             hält Symlink, Tests und static/.claude aus dem Build-Kontext
@@ -740,7 +760,7 @@ Fest in `config.py`: `git_dir` = `/repo.git`, `github_repository` = `OutofSkill/
 ### Starten
 
 Einmalig:
-1. Migrationen `20261106120000_dev_site`, `20261106180000_integrity_tuning` und `20261214120000_audio_conversion` im SQL-Editor ausführen (siehe README von `zamaric-database` → „Migrationen“). Ohne die letzte scheitern die MP3-Umwandlung und `GET /api/songs/{id}` im Upload-Tool.
+1. Migrationen `20261106120000_dev_site`, `20261106180000_integrity_tuning` und `20261214120000_audio_conversion` im SQL-Editor ausführen (siehe README von `zamaric-database` → „Migrationen“). Ohne die letzte scheitern die MP3-Umwandlung und `GET /api/songs/{id}` im Upload-Tool. Das Upload-Tool braucht außerdem `20261219120000_release_delay_switch`.
 2. Im NetBird-Dashboard einen Setup-Key erzeugen und die Zugriffsregel anlegen (siehe oben).
 3. Optional den GitHub-Token anlegen.
 
@@ -759,7 +779,7 @@ mkdir -p board-backups
 docker compose cp api:/data/backups/. ./board-backups
 ```
 
-Danach liegen die Tagessicherungen `board-JJJJ-MM-TT.sqlite3` in `dev/board-backups/` (steht in `.gitignore`). Das `/.` sorgt dafür, dass die Dateien auch beim zweiten Abholen direkt dort landen und nicht in `board-backups/backups/`.
+Danach liegen die Tagessicherungen `board-JJJJ-MM-TT.sqlite3` und die Sicherungen vor Schema-Stand 4 (`before-schema-4-JJJJ-MM-TT-HHMMSS.sqlite3`) in `dev/board-backups/` (steht in `.gitignore`). Das `/.` sorgt dafür, dass die Dateien auch beim zweiten Abholen direkt dort landen und nicht in `board-backups/backups/`.
 
 **Board wiederherstellen** aus einer Sicherung in `board-backups/` (im Ordner `dev`):
 1. `docker compose stop api`
@@ -796,13 +816,18 @@ Alle Punkte des [Upload-Tools](#sicherheit) gelten hier genauso: feste Fehlercod
 
 Das Board liegt in `/data/board.sqlite3` im Docker-Volume `board-data`, nicht in Supabase. `board.py` legt Datei und Tabellen beim ersten Zugriff an, mit `journal_mode = wal`, `foreign_keys = on` und `busy_timeout` 5 s. Jeder Zugriff öffnet eine eigene Verbindung in einem Thread und läuft hinter einem Lock in einer Transaktion (`begin immediate`). Es gibt nur einen Worker, der Lock reicht also gegen gleichzeitiges Verschieben.
 
-**Schema-Stand:** steht in `pragma user_version` (derzeit `3`). Die Schritte stehen in `SCHEMA_STEPS` in `board.py`, eine spätere Änderung kommt als neuer Eintrag ans Ende und läuft beim nächsten Start genau einmal, jeweils in einer eigenen Transaktion. Ist die Datei neuer als der Code (z. B. nach dem Zurückgehen auf ein älteres Image), schreibt `board.py` nichts, loggt „Board-Datei hat Schema …“ und antwortet mit `500` (`SchemaTooNew`).
+**Schema-Stand:** steht in `pragma user_version` (derzeit `4`). Die Schritte stehen in `SCHEMA_STEPS` in `board.py`, eine spätere Änderung kommt als neuer Eintrag ans Ende und läuft beim nächsten Start genau einmal, jeweils in einer eigenen Transaktion. Ist die Datei neuer als der Code (z. B. nach dem Zurückgehen auf ein älteres Image), schreibt `board.py` nichts, loggt „Board-Datei hat Schema …“ und antwortet mit `500` (`SchemaTooNew`).
 
 | Stand | Inhalt |
 |---|---|
 | 1 | `board_column`, `board_card` |
 | 2 | `hidden_finding`, `file_check_result` (Panel „Prüfungen“ im Bereich Datenbank) |
 | 3 | `latency_sample` (Messungen der Antwortzeit), mit `if not exists` |
+| 4 | Farben sind Prioritäten: `default` und `purple` werden `blue`, sonst ändert sich an keiner Karte etwas |
+
+**Sicherung vor Stand 4:** Bevor `board.py` eine vorhandene Datei umwandelt, sichert es sie nach `/data/backups/before-schema-4-JJJJ-MM-TT-HHMMSS.sqlite3` (Zeit in Berlin). Jeder Start des Containers, der umwandelt, legt höchstens eine eigene Datei an, ältere bleiben liegen. Die Datei zählt nicht zu den 14 Tagessicherungen und wird nie automatisch gelöscht. Scheitert die Sicherung, wird nichts umgewandelt und das Board antwortet mit `500`.
+
+**Zurück auf ein Image vor Stand 4:** wie unten für Stand 3 beschrieben, mit `pragma user_version = 3`. Die Tabellen sind gleich, die Karten bleiben. Die früheren Farben `default` und `purple` stehen nur noch in der Sicherung.
 
 **Zurück auf ein Image vor Stand 3:** Das alte Image lehnt die Datei ab wie unten beschrieben. Schritt 3 legt nur `latency_sample` an, `pragma user_version = 2` reicht also. Die Tabelle darf liegen bleiben: Schritt 3 legt sie mit `if not exists` an und läuft beim nächsten Update deshalb trotzdem durch. Im Ordner `dev`: `docker compose stop api`, dann solange noch das neue Image gebaut ist
 ```bash
@@ -836,7 +861,7 @@ und danach den alten Stand auschecken und `docker compose up -d --build`.
 | `column_id` | integer | → `board_column`, wird mit der Spalte gelöscht |
 | `title` | text | 0–200 Zeichen, Standard leer |
 | `body` | text | Markdown, höchstens 20 000 Zeichen, Standard leer |
-| `color` | text | Farbe des Zettels: `default`, `red`, `orange`, `yellow`, `green`, `blue`, `purple`, Standard `default` |
+| `color` | text | Priorität des Zettels: `red` (Dringend), `orange` (Hoch), `yellow` (Mittel), `green` (Niedrig), `blue` (Standard). `board.py` setzt sie immer selbst. Die Tabelle erlaubt auch noch `default` und `purple`, seit Stand 4 schreibt sie niemand mehr |
 | `position` | integer | ab 0 innerhalb der Spalte, lückenlos. Neue Karten kommen ans Ende |
 | `created_at`, `updated_at` | text (ISO-8601 UTC) | `updated_at` nur bei geändertem Titel, Text oder Farbe |
 
@@ -886,8 +911,8 @@ Für alle gilt die Tabelle unter [Upload-Tool → Endpunkte](#endpunkte) (`401`,
 | `PATCH` | `/api/board/columns/{id}` `{ title }` | `{ id, title }` | `404`, `422` |
 | `DELETE` | `/api/board/columns/{id}` | `204`, Karten fallen mit weg | `404` |
 | `POST` | `/api/board/columns/{id}/move` `{ index }` | `204` | `404`, `422` |
-| `POST` | `/api/board/cards` `{ column_id, title?, body?, color? }` | `201`, neue Karte am Ende der Spalte, ohne `title`/`body` leer, ohne `color` `default` | `404`, `422` |
-| `PATCH` | `/api/board/cards/{id}` `{ title, body, color? }` (Titel und Text Pflicht, ohne `color` bleibt die Farbe) | Karte | `404`, `422` |
+| `POST` | `/api/board/cards` `{ column_id, title?, body?, color? }` | `201`, neue Karte am Ende der Spalte, ohne `title`/`body` leer, ohne `color` `blue`. `default` und `purple` (Tab von vor der Umwandlung) werden `blue` | `404`, `422` |
+| `PATCH` | `/api/board/cards/{id}` `{ title?, body?, color? }` (was fehlt, bleibt, wie es ist; `color` wie beim Anlegen) | Karte | `404`, `422` |
 | `DELETE` | `/api/board/cards/{id}` | `204` | `404` |
 | `POST` | `/api/board/cards/{id}/move` `{ column_id, index }` | `204` | `404`, `422` |
 | `GET` | `/api/integrity` | `{ checked_at, findings: [integrity_report(files)] }` | `502` |
@@ -969,7 +994,7 @@ Zwei Dateien laufen gleichzeitig. Jede Datei verlängert die Session; endet sie 
 | `cron` | `latest` (letzter Lauf), `failed_24h` | `cron_runs(50)` |
 | `content` | `songs`, `pending_songs`, `playbacks`, `sheet_music`, `count_ins`, `categories` | Zählabfragen (`count=exact`), sichtbar = `release_at is null` |
 | `repo` | `head`, `fetched_at`, `latest` (Commit), `this_week`, `last_week`, `weeks` (12) | git, Wochen bei jeder Anfrage aus einem Zähler je HEAD gebaut |
-| `releases` | `next` (früheste wartende Freigabe), `more` | `pending_releases()` |
+| `releases` | `pending` (ganze Warteliste, nächste Freigabe zuerst) | `pending_releases()` |
 | `storage` | `buckets`, `total_bytes` | `storage_usage(files)`, 5 min gecacht |
 | `notifications` | `latest` (3) | `notification_feed(3)` |
 
@@ -983,8 +1008,8 @@ Navigation über den Hash (`#overview` als Start, `#board`, `#repo`, `#database`
 
 - **Übersicht** (Startbereich): aktualisiert sich jede Minute, solange der Tab sichtbar ist, beim Zurückkehren sofort, und baut sich nur neu, wenn sich etwas geändert hat. Kein Knopf und kein Hinweis darauf; schlägt ein Neuladen fehl, steht neben dem Titel „Nicht aktuell: <Grund>“. Jede Kachel außer Inhalt führt in ihren Bereich. Ab 1200 × 600 px füllt die Seite genau den Bildschirm (Ampeln oben, darunter 3 + 2 Kacheln), darunter 2 Spalten, unter 640 px 1 Spalte. Inhalt als Balken (wartende Songs schraffiert), Speicher als Ring.
   - **Ampeln:** Supabase und Speicher (je erreichbar mit Antwortzeit, Fehlmessungen in 24 h, bei Ausfall „seit …“), GitHub (letzter Lauf mit Commit), Integrität (Fehler und Warnungen), Cron (letzter Lauf; gelb, wenn 2 h lang keiner kam). Grau heißt unbekannt oder nicht eingerichtet. Jede Ampel hat Symbol und Text, nicht nur Farbe.
-  - **Kacheln:** Inhalt (Songs, davon wartend, Playbacks, Noten, Einzähler, Kategorien), Repo (letzter Commit, diese Woche gegen Vorwoche, 12 Wochen als Säulen, zuletzt gepullt), Nächste Freigabe (überfällige als „fällig“ markiert), Speicher je Bucket, die letzten 3 Nachrichten.
-- **Board:** Spalten nebeneinander, horizontal scrollbar, auch mit dem normalen Mausrad (über einer Kartenliste, die selbst scrollt, bleibt es senkrecht). Spalten anlegen, inline umbenennen, über ⋯ verschieben oder am Griff ziehen, löschen (mit Rückfrage, wenn Karten drin sind). Karten mit Titel, Farbe und Markdown-Text im Editor (Schreiben/Vorschau, ⌘/Strg+Enter speichert), Spalte im Editor wählbar, per Drag & Drop innerhalb und zwischen Spalten. Änderungen erscheinen sofort, schlägt die Anfrage fehl, lädt das Board neu. Schlägt auch das Neuladen fehl, bleiben die Spalten stehen und eine Fehlerzeile mit „Erneut versuchen“ erscheint.
+  - **Kacheln:** Inhalt (Songs, davon wartend, Playbacks, Noten, Einzähler, Kategorien), Repo (letzter Commit, diese Woche gegen Vorwoche, 12 Wochen als Säulen, zuletzt gepullt), Warteliste (alle wartenden neuen Songs und Änderungen mit Kategorie, Inhalt und Freigabe, überfällige als „fällig“ markiert, scrollt bei langer Liste in der Kachel), Speicher je Bucket, die letzten 3 Nachrichten.
+- **Board:** Spalten nebeneinander, horizontal scrollbar, auch mit dem normalen Mausrad (über einer Kartenliste, die selbst scrollt, bleibt es senkrecht). Spalten anlegen, inline umbenennen, über ⋯ verschieben oder am Griff ziehen, löschen (mit Rückfrage, wenn Karten drin sind). Karten mit Titel, Priorität und Markdown-Text im Editor (Schreiben/Vorschau, ⌘/Strg+Enter speichert), Spalte im Editor wählbar, per Drag & Drop innerhalb und zwischen Spalten. Prioritäten sind die Farben Rot (Dringend), Orange (Hoch), Gelb (Mittel), Grün (Niedrig) und Blau (Standard, Vorgabe für neue Karten), immer auch als Text. „Nach Bereich“ zeigt die Spalten, „Nach Priorität“ fünf Gruppen von Rot nach Blau, darin nach Bereich und Platz geordnet; die Wahl bleibt im `localStorage` (`zamaric-dev.board-view`). Dort ändert Ziehen in eine andere Gruppe nur die Priorität, Bereich und Platz bleiben, und eine neue Karte landet im ersten Bereich, wenn man im Editor keinen anderen wählt. Spalten bearbeitet man nur in „Nach Bereich“. Änderungen erscheinen sofort, schlägt die Anfrage fehl, lädt das Board neu. Schlägt auch das Neuladen fehl, bleiben die Spalten stehen und eine Fehlerzeile mit „Erneut versuchen“ erscheint.
 - **Repo** (App-Repo `zamaric`): Verlauf (nach Tag, eine Zeile pro Commit mit Art als Chip, Hash, Uhrzeit, +/− Zeilen, „Mehr laden“, „gepullt vor …“ im Kopf), Statistik (Kennzahlen inkl. Autoren, Commits pro Woche ab dem ersten Commit, Sprachen neben Commit-Arten, meistgeänderte Dateien), README gerendert mit Inhaltsverzeichnis auf Lesebreite, GitHub (letzter Lauf mit Jobs und Schritten, ältere als Tabelle, lädt jede Minute nach, solange ein Lauf noch läuft, auch nach einem Fehler).
 - **Datenbank:**
   - **Prüfungen:** ein Panel über die volle Breite mit drei Abschnitten. Jede Prüfung ist eine eigene Zeile und läuft immer über das ganze Backend, nie nur über einen Song.
@@ -1043,7 +1068,7 @@ Navigation über den Hash (`#overview` als Start, `#board`, `#repo`, `#database`
     | `pdf_invalid` | error | PDF beginnt nicht mit `%PDF` oder hat kein `%%EOF` in den letzten 1024 Bytes |
 
     In der Zeile `mp3_variable_bitrate` steht zusätzlich „In CBR 320 umwandeln“ (mit Rückfrage, Fortschritt wie beim Nachtragen, siehe [MP3-Umwandlung](#mp3-umwandlung)). Darunter nach dem Durchgang „n Dateien bleiben VBR“ zum Aufklappen (Song, Datei, Grund) und, solange es welche gibt, „Originale aufbewahrt: n (Größe), gelöscht ab <Datum>“ mit „Zurücknehmen“ (mit Rückfrage, gesperrt während eines Durchgangs). Nach Umwandeln und Zurücknehmen läuft `mp3_variable_bitrate` neu, nach dem Umwandeln laden auch Unbenutzte Dateien und Speicher neu.
-  - **Unbenutzte Dateien** (`unused_files(files)`), Knopf „Löschen“ mit Rückfrage, danach laden Dateien und Speicher neu und die DB-Regeln laufen erneut. Fehlende Dateien stehen nur in den DB-Regeln (`file_missing`).
+  - **Unbenutzte Dateien** (`unused_files(files)`, ersetzte Dateien erst 24 Stunden nach dem Ersetzen), Knopf „Löschen“ mit Rückfrage, danach laden Dateien und Speicher neu und die DB-Regeln laufen erneut. Fehlende Dateien stehen nur in den DB-Regeln (`file_missing`).
   - **Speicher** je Bucket mit den 20 größten Dateien, **Wartende Freigaben**, **Cron-Läufe** (rechts neben den drei anderen, so viele Läufe wie in die Höhe passen, ältere aufklappbar; Meldung nur bei Fehlschlag).
 - **Nachrichten:** Verlauf aus `notification_feed()`, ein Panel pro Tag, eine Zeile pro Nachricht, mit Suche und Zustellstatus aus `status_code`.
 - **Server:** je ein Abschnitt für Supabase und Speicher mit aktueller Messung, Median, P95, Fehlmessungen (24 h), Verlauf als Linie mit roten Ausfällen, Ausfälle als Zeiträume, Tabelle pro Stunde. Aktualisiert sich jede Minute, solange der Tab sichtbar ist.
@@ -1051,7 +1076,7 @@ Navigation über den Hash (`#overview` als Start, `#board`, `#repo`, `#database`
 
 ### Tests
 
-`dev/website/tests/` testet `content_checks.js`: jede Inhaltsregel, beide Stände einer wartenden Änderung mit ihren Labels, wartende Songs, NFC und die Schlüssel der Funde (gleich nach der Freigabe, unabhängig von Label und Zahlen). Die Snapshots sind nachgebaut. Braucht nur Node, keine Pakete, und liegt außerhalb von `static/` (und per `.dockerignore` außerhalb des Build-Kontexts). Im Repo-Ordner:
+`dev/website/tests/` testet `content_checks.js`: jede Inhaltsregel, beide Stände einer wartenden Änderung mit ihren Labels, wartende Songs, NFC und die Schlüssel der Funde (gleich nach der Freigabe, unabhängig von Label und Zahlen). Die Snapshots sind nachgebaut. `board_priorities.test.js` prüft Prioritäten, Gruppierung und die gemerkte Ansicht. Braucht nur Node, keine Pakete, und liegt außerhalb von `static/` (und per `.dockerignore` außerhalb des Build-Kontexts). Im Repo-Ordner:
 
 ```bash
 node --test dev/website/tests/

@@ -11,7 +11,22 @@ import {
   isIgnoredName,
   warningOrder,
 } from "./check.js";
-import { demoExistingSong, demoReference } from "./demo.js";
+import { demoExistingSongs, demoReference } from "./demo.js";
+import {
+  berlinTimeZone,
+  createBerlinDate,
+  describeEarliestRelease,
+  describePendingSong,
+  describeReleaseContents,
+  describeUploadOutcome,
+  findEarliestReleaseDay,
+  formatDay,
+  formatReleaseDay,
+  formatReleaseMoment,
+  isNewSongPending,
+  releaseHour,
+  splitBerlinDate,
+} from "./releases.js";
 
 // Seite
 const isDemo = new URLSearchParams(location.search).has("demo"); // Merker für den Testmodus (?demo)
@@ -30,6 +45,7 @@ const steps = [ // Schritte des Assistenten in ihrer Reihenfolge
 const state = { // Zustand des Assistenten
   step: 0, // Index des aktuellen Schritts
   reference: null, // Nachschlagedaten vom Server
+  isReferenceStale: false, // Merker, ob das letzte Laden der Nachschlagedaten fehlschlug
   categoryId: null, // Gewählte Kategorie
   songName: null, // Name des gewählten Song-Ordners
   files: [], // Eingelesene Dateien mit Pfad, Größe und File
@@ -63,6 +79,7 @@ let sharedAudioContext = null; // Gemeinsamer AudioContext, erst bei Bedarf ange
 let isSignedIn = false; // Merker für gültige Anmeldung
 let loginDialog = null; // Offener Anmeldedialog
 let isReferenceRefreshRunning = false; // Merker für laufendes Neuladen der Nachschlagedaten
+let isStaleReferenceShown = false; // Merker, ob die gezeichnete Warteliste „Stand nicht aktualisiert“ meldet
 
 // Fehlertexte
 const uploadErrors = { // Fehlertexte zu den Fehlercodes des Uploads
@@ -77,6 +94,7 @@ const uploadErrors = { // Fehlertexte zu den Fehlercodes des Uploads
   storage_failed: "Speichern fehlgeschlagen. Später erneut versuchen.",
   storage_rejected: "Nicht hochgeladen. Der Speicher hat eine Datei abgelehnt.",
   database_failed: "Eintragen fehlgeschlagen. Später erneut versuchen.",
+  database_unclear: "Ergebnis unklar. Bitte erst nachsehen, ob der Song oder die Änderung schon da ist.",
 };
 
 const conversionReasons = { // Lesbare Gründe, warum sich eine VBR-MP3 nicht in CBR umwandeln ließ
@@ -215,8 +233,6 @@ const draftKey = "zamaric-upload-draft"; // localStorage-Schlüssel des Entwurfs
 const draftMaximumAgeMilliseconds = 7 * 24 * 60 * 60 * 1000; // Höchstalter eines Entwurfs
 
 // Freigabe
-const berlinTimeZone = "Europe/Berlin"; // Zeitzone der Freigaben
-const releaseHour = 4; // Stunde der Freigabe in Berliner Zeit
 const weekdayNames = ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"]; // Wochentage im Kalenderkopf
 const releaseDateFormat = new Intl.DateTimeFormat("de-DE", { timeZone: berlinTimeZone, day: "2-digit", month: "2-digit", year: "numeric" }); // Format des Freigabetags
 
@@ -373,8 +389,11 @@ async function refreshReference() {
   isReferenceRefreshRunning = true;
   const reference = await loadReference().catch(() => null);
   isReferenceRefreshRunning = false;
-  if (!reference || !canRefreshReference()) return;
-  if (JSON.stringify(reference) === JSON.stringify(state.reference)) return;
+  if (!canRefreshReference()) return;
+  if (!reference || JSON.stringify(reference) === JSON.stringify(state.reference)) {
+    if (state.isReferenceStale !== isStaleReferenceShown && steps[state.step].id === "folder") render();
+    return;
+  }
   state.reference = reference;
   if (state.checkResult) {
     await runCheck();
@@ -391,13 +410,20 @@ function canRefreshReference() {
 
 async function loadReference() {
   if (isDemo) return structuredClone(demoReference);
-  const response = await request("/api/reference");
-  if (!response.ok) throw new Error("reference");
-  return response.json();
+  try {
+    const response = await request("/api/reference");
+    if (!response.ok) throw new Error("reference");
+    const reference = await response.json();
+    state.isReferenceStale = false;
+    return reference;
+  } catch (error) {
+    if (!(error instanceof SessionExpired)) state.isReferenceStale = true;
+    throw error;
+  }
 }
 
 async function loadExistingSong(songId) {
-  if (isDemo) return structuredClone(demoExistingSong);
+  if (isDemo) return structuredClone(demoExistingSongs.find((existingSong) => existingSong.song_id === songId));
   const response = await request(`/api/songs/${encodeURIComponent(songId)}`);
   if (!response.ok) throw new Error("song");
   return response.json();
@@ -1578,78 +1604,17 @@ function buildKeptCard(title, names) {
 // Freigabe
 /** Prüft, ob die gewählte Freigabe frühestmöglich ist oder nicht vor dem frühesten Tag liegt */
 function isReleaseDateValid() {
-  return state.release.mode === "earliest" || (state.release.date !== "" && state.release.date >= findEarliestReleaseDay());
+  return state.release.mode === "earliest" || (state.release.date !== "" && state.release.date >= findEarliestReleaseDay(isReleaseDelayActive()));
 }
 
-/** Gibt den ersten Freigabetag zurück, dessen Freigabe mindestens 24 Stunden nach [uploadedAt] liegt */
-function findEarliestReleaseDay(uploadedAt = new Date()) {
-  return findReleaseDayAtOrAfter(new Date(uploadedAt.getTime() + 24 * 60 * 60 * 1000));
+/** Gibt zurück, ob neue Songs und Änderungen gerade mindestens 24 Stunden warten, laut Server */
+function isReleaseDelayActive() {
+  return state.reference.is_release_delay_active;
 }
 
-function findReleaseDayAtOrAfter(earliestMoment) {
-  const berlinDate = splitBerlinDate(earliestMoment);
-  const sameDay = formatDay(berlinDate.year, berlinDate.month, berlinDate.day);
-  if (createBerlinDate(sameDay, releaseHour) >= earliestMoment) return sameDay;
-  return formatDay(berlinDate.year, berlinDate.month, berlinDate.day + 1);
-}
-
-function splitBerlinDate(date) {
-  const dateParts = new Intl.DateTimeFormat("en-CA", {
-    timeZone: berlinTimeZone,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    hourCycle: "h23",
-  }).formatToParts(date);
-  const readPart = (partType) => Number(dateParts.find((datePart) => datePart.type === partType).value);
-  return { year: readPart("year"), month: readPart("month"), day: readPart("day"), hour: readPart("hour"), minute: readPart("minute") };
-}
-
-/** Formatiert einen Kalendertag als „JJJJ-MM-TT“; Überläufe wie Tag 32 rollen in den nächsten Monat */
-function formatDay(year, month, day) {
-  const date = new Date(Date.UTC(year, month - 1, day));
-  return date.toISOString().slice(0, 10);
-}
-
-function createBerlinDate(day, hour) {
-  const [year, month, dayOfMonth] = day.split("-").map(Number);
-  const guessedTime = Date.UTC(year, month - 1, dayOfMonth, hour);
-  const berlinDate = splitBerlinDate(new Date(guessedTime));
-  const shownTime = Date.UTC(berlinDate.year, berlinDate.month - 1, berlinDate.day, berlinDate.hour, berlinDate.minute);
-  return new Date(guessedTime - (shownTime - guessedTime));
-}
-
-function formatReleaseMoment(moment) {
-  const berlinDate = splitBerlinDate(moment);
-  if (berlinDate.hour === releaseHour && berlinDate.minute === 0) return formatReleaseDay(formatDay(berlinDate.year, berlinDate.month, berlinDate.day));
-  const text = new Intl.DateTimeFormat("de-DE", {
-    timeZone: berlinTimeZone,
-    weekday: "short",
-    day: "2-digit",
-    month: "2-digit",
-    year: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-  }).format(moment);
-  return `${text} Uhr`;
-}
-
-function formatReleaseDay(day) {
-  const text = new Intl.DateTimeFormat("de-DE", {
-    timeZone: berlinTimeZone,
-    weekday: "short",
-    day: "2-digit",
-    month: "2-digit",
-    year: "numeric",
-  }).format(createBerlinDate(day, releaseHour));
-  return `${text} um ${releaseHour} Uhr`;
-}
-
-/** Prüft, ob der bestehende Song beim Aktualisieren noch auf seine Freigabe wartet */
+/** Prüft, ob der bestehende Song beim Aktualisieren laut Warteliste noch auf seine Freigabe wartet */
 function isSongPendingRelease() {
-  return state.update != null && parseServerTime(state.update.existingSong.release_at) > new Date();
+  return state.update != null && isNewSongPending(state.reference.pending_releases, state.update.songId);
 }
 
 // Verlag
@@ -1739,6 +1704,7 @@ function renderFolderStep() {
     input,
     state.folderError ? createElement("p", { class: "form-error", role: "alert" }, state.folderError) : null,
     buildPageNavigation({ nextButton: buildNextButton() }),
+    buildPendingReleasesCard(),
     buildRecentUploadsCard(),
   ];
 }
@@ -1873,6 +1839,64 @@ function summarizeFolder() {
   ].join(" · ");
 }
 
+function buildPendingReleasesCard() {
+  if (!state.reference) return null;
+  const pendingReleases = state.reference.pending_releases;
+  isStaleReferenceShown = state.isReferenceStale;
+  return createElement(
+    "section",
+    { class: "card" },
+    createElement(
+      "div",
+      { class: "section-head" },
+      createElement("h2", {}, "Warteliste", pendingReleases.length > 0 ? createElement("span", { class: "count" }, String(pendingReleases.length)) : null),
+    ),
+    state.isReferenceStale ? buildStaleReferenceNote() : null,
+    isReleaseDelayActive() ? null : createElement("p", { class: "muted" }, "Neue Uploads werden gerade sofort freigegeben. Hier steht nur, was einen späteren Termin hat."),
+    pendingReleases.length > 0
+      ? buildPendingReleasesTable(pendingReleases)
+      : state.isReferenceStale
+        ? null
+        : createElement("p", { class: "muted" }, "Gerade wartet kein Song und keine Änderung."),
+  );
+}
+
+function buildStaleReferenceNote() {
+  return createElement(
+    "p",
+    { class: "form-error", role: "alert" },
+    "Stand nicht aktualisiert. ",
+    createElement("button", { class: "link", type: "button", onclick: refreshReference }, "Erneut laden"),
+  );
+}
+
+function buildPendingReleasesTable(pendingReleases) {
+  return createElement(
+    "div",
+    { class: "table-wrap pending-releases", tabindex: "0", role: "region", "aria-label": "Warteliste" },
+    createElement(
+      "table",
+      {},
+      createElement("thead", {}, createElement("tr", {}, ["Song", "Kategorie", "Art", "Inhalt", "Freigabe"].map((title) => createElement("th", {}, title)))),
+      createElement(
+        "tbody",
+        {},
+        pendingReleases.map((pendingRelease) =>
+          createElement(
+            "tr",
+            {},
+            createElement("td", {}, pendingRelease.song_name),
+            createElement("td", {}, pendingRelease.category_name),
+            createElement("td", {}, pendingRelease.is_new_song ? "Neuer Song" : "Änderung"),
+            createElement("td", {}, describeReleaseContents(pendingRelease)),
+            createElement("td", {}, formatReleaseMoment(parseServerTime(pendingRelease.release_at))),
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
 function buildRecentUploadsCard() {
   const songs = listUploadedSongs();
   if (songs.length === 0) return null;
@@ -1906,6 +1930,7 @@ function listUploadedSongs() {
       ...song,
       created_at: parseServerTime(song.created_at),
       release_at: parseServerTime(song.release_at),
+      isPending: isNewSongPending(state.reference.pending_releases, song.id),
     }));
 }
 
@@ -1933,10 +1958,10 @@ function buildSongTable(songs, categoryNamesById) {
             createElement("td", {}, `${uploadDateFormat.format(song.created_at)} Uhr`),
             createElement(
               "td",
-              { class: song.release_at <= new Date() ? "" : "muted" },
-              song.release_at <= new Date()
-                ? `freigegeben am ${releaseDateFormat.format(song.release_at)}`
-                : `wartet bis ${formatReleaseMoment(song.release_at)}`,
+              { class: song.isPending ? "muted" : "" },
+              song.isPending
+                ? `wartet bis ${formatReleaseMoment(song.release_at)}`
+                : `freigegeben am ${releaseDateFormat.format(song.release_at)}`,
             ),
           ),
         ),
@@ -3013,7 +3038,7 @@ function renderOverviewStep() {
         { class: "card outcome success" },
         createElement("span", { class: "outcome-icon", "aria-hidden": "true" }, "✓"),
         createElement("h1", {}, upload.isUpdate ? "Gespeichert" : "Hochgeladen"),
-        createElement("p", {}, describeUploadOutcome(upload, checkResult.song_name)),
+        createElement("p", {}, describeUploadOutcome(upload, checkResult.song_name, isSongPendingRelease())),
         createElement("button", { class: "button primary", type: "button", onclick: resetSong }, "Nächsten Song wählen"),
       ),
     ];
@@ -3146,24 +3171,12 @@ function renderOverviewStep() {
   ];
 }
 
-function describeUploadOutcome(upload, songName) {
-  if (!upload.isUpdate) return `„${songName}“ erscheint am ${formatReleaseDay(upload.releaseDay)} in der App.`;
-  if (!upload.hasRowChanges) return `Verlag und Link von „${songName}“ sind geändert und gelten sofort.`;
-  if (!upload.releaseAt) return `Die Änderungen an „${songName}“ sind gespeichert.`;
-  if (isSongPendingRelease()) return `Die Änderungen gelten sofort. „${songName}“ erscheint am ${formatReleaseMoment(upload.releaseAt)} in der App.`;
-  return `Die Änderungen an „${songName}“ erscheinen am ${formatReleaseMoment(upload.releaseAt)} in der App. Bis dahin bleibt der alte Stand sichtbar.`;
-}
-
 function buildPendingReleaseCard() {
   return createElement(
     "section",
     { class: "card" },
     createElement("h2", {}, "Freigabe"),
-    createElement(
-      "p",
-      { class: "muted" },
-      `„${state.songName}“ wartet noch auf seine Freigabe am ${formatReleaseMoment(parseServerTime(state.update.existingSong.release_at))}. Die Änderungen gelten deshalb sofort. Ändern sich Noten, Playbacks oder Einzähler, rückt die Freigabe auf frühestens 24 Stunden danach, ein späterer Termin bleibt.`,
-    ),
+    createElement("p", { class: "muted" }, describePendingSong(state.songName, parseServerTime(state.update.existingSong.release_at), isReleaseDelayActive())),
   );
 }
 
@@ -3248,7 +3261,7 @@ function listManifestPaths(manifest) {
 }
 
 function buildReleaseSection(isDisabled) {
-  const earliestDay = findEarliestReleaseDay();
+  const earliestDay = findEarliestReleaseDay(isReleaseDelayActive());
   const release = state.release;
   const chooseMode = (mode) => {
     release.mode = mode;
@@ -3267,7 +3280,7 @@ function buildReleaseSection(isDisabled) {
         "div",
         { class: "option-list", role: "group", "aria-label": "Freigabe" },
         [
-          ["earliest", "Frühestmöglich", formatReleaseDay(earliestDay)],
+          ["earliest", "Frühestmöglich", describeEarliestRelease(isReleaseDelayActive())],
           ["date", "An einem bestimmten Tag", release.mode === "date" && isReleaseDateValid() ? formatReleaseDay(release.date) : "im Kalender wählen"],
         ].map(([mode, label, detail]) =>
           createElement(
@@ -3609,7 +3622,7 @@ function startUpload() {
     if (uploadRequest.status === 201) {
       let releaseAt = null;
       try {
-        releaseAt = isUpdate ? parseServerTime(JSON.parse(uploadRequest.responseText).release_at) : null;
+        releaseAt = parseServerTime(JSON.parse(uploadRequest.responseText).release_at);
       } catch {
         releaseAt = null;
       }
@@ -3632,7 +3645,8 @@ function startUpload() {
     render();
   });
   uploadRequest.addEventListener("error", () => {
-    state.upload = { status: "failed", text: "Keine Verbindung zum Server." };
+    const wasFullySent = state.upload?.progress === 1;
+    state.upload = { status: "failed", text: wasFullySent ? uploadErrors.database_unclear : "Keine Verbindung zum Server." };
     render();
   });
   uploadRequest.send(formData);
@@ -3668,9 +3682,10 @@ function describeConversionFailure(failedFile) {
   return `${fileLabel}: ${reason}. ${hint}`;
 }
 
-/** Gibt den gewählten Freigabetag zurück, bei „Frühestmöglich“ den frühesten */
+/** Gibt den gewählten Freigabetag zurück, bei „Frühestmöglich“ den frühesten oder null für sofort */
 function getReleaseDay() {
-  return state.release.mode === "date" ? state.release.date : findEarliestReleaseDay();
+  if (state.release.mode === "date") return state.release.date;
+  return isReleaseDelayActive() ? findEarliestReleaseDay(true) : null;
 }
 
 /** Prüft, ob das Manifest Einzähler, Playbacks oder Noten ändert, nicht nur den Verlag */
