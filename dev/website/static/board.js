@@ -3,6 +3,7 @@ import Sortable from "./vendor/sortable.esm.js";
 
 // Eigene Dateien
 import { createElement, createIcon, describeError, formatRelativeTime, prefersReducedMotion, renderMarkdown, request, SessionExpired, showConfirmDialog } from "./app.js";
+import { boardViews, cardPriorities, defaultPriority, getCardPriority, getPriorityLabel, groupCardsByPriority, resolveBoardView } from "./board_priorities.js";
 
 const maximumColumnTitleLength = 200; // Höchstlänge eines Spaltentitels
 const maximumCardTitleLength = 200; // Höchstlänge eines Kartentitels
@@ -13,18 +14,12 @@ const narrowAddColumnWidth = 56; // Breite des schmalen Zettels „+ Spalte“ i
 const clickLockAfterDragMilliseconds = 300; // Sperre für Klicks auf Karten nach dem Ziehen
 const wheelPauseMilliseconds = 180; // Pause, nach der eine Scrollbewegung als beendet gilt
 const wheelLineHeight = 16; // Höhe einer Zeile in px, wenn das Mausrad Zeilen meldet
-const cardColors = [ // Wählbare Kartenfarben mit deutschem Namen
-  { value: "default", label: "Standard" },
-  { value: "red", label: "Rot" },
-  { value: "orange", label: "Orange" },
-  { value: "yellow", label: "Gelb" },
-  { value: "green", label: "Grün" },
-  { value: "blue", label: "Blau" },
-  { value: "purple", label: "Lila" },
-];
-const cardColorValues = new Set(cardColors.map((color) => color.value)); // Gültige Werte der Kartenfarben
+const boardViewStorageKey = "zamaric-dev.board-view"; // localStorage-Schlüssel der gewählten Ansicht
 
 let board = null; // Geladenes Board mit Spalten und Karten
+let boardView = "area"; // Gewählte Ansicht, „area“ oder „priority“
+const latestPriorityChangeByCardId = new Map(); // Laufende Nummer der letzten Prioritätswahl je Karte
+const queuedPriorityChangeByCardId = new Map(); // Promise der zuletzt eingereihten Prioritätsänderung je Karte, liefert, ob sie gespeichert wurde
 let sortables = []; // Sortable-Instanzen der Spalten und Kartenlisten
 let columnsElement = null; // Container der Spalten
 let addColumnElement = null; // Zettel „+ Spalte“ rechts neben den Spalten
@@ -46,6 +41,7 @@ export async function renderBoard(container, options = {}) {
   signal = options.signal ?? null;
   board = null;
   isCreatingColumn = false;
+  boardView = readStoredBoardView();
   statusElement = createElement("p", { class: "board-status", role: "status", "aria-live": "polite" });
   columnsElement = createElement("div", { class: "board-columns" });
   // „+ Spalte“ steht wie „+ Karte“ als leerer Zettel rechts neben der letzten Spalte
@@ -65,6 +61,7 @@ export async function renderBoard(container, options = {}) {
       "section",
       { class: "page page-board" },
       createElement("h1", { class: "visually-hidden" }, "Board"),
+      createViewSwitch(),
       createElement("div", { class: "board-surface" }, scrollerElement, statusElement),
     ),
   );
@@ -86,6 +83,37 @@ export async function renderBoard(container, options = {}) {
   await loadBoard();
 }
 
+function readStoredBoardView() {
+  try {
+    return resolveBoardView(localStorage.getItem(boardViewStorageKey));
+  } catch {
+    return "area";
+  }
+}
+
+function createViewSwitch() {
+  const viewButtons = boardViews.map((view) =>
+    createElement(
+      "button",
+      { class: "tab", type: "button", "aria-pressed": String(view.value === boardView), "data-view": view.value, onclick: () => showBoardView(view.value, viewButtons) },
+      view.label,
+    ),
+  );
+  return createElement("div", { class: "tabs board-views", role: "group", "aria-label": "Karten ordnen" }, viewButtons);
+}
+
+function showBoardView(selectedView, viewButtons) {
+  if (selectedView === boardView) return;
+  boardView = selectedView;
+  for (const viewButton of viewButtons) viewButton.setAttribute("aria-pressed", String(viewButton.dataset.view === selectedView));
+  try {
+    localStorage.setItem(boardViewStorageKey, selectedView);
+  } catch {}
+  isCreatingColumn = false;
+  drawBoard();
+  scrollerElement.scrollTo({ left: 0, behavior: "instant" });
+}
+
 function startNewColumn() {
   if (!board) return;
   isCreatingColumn = true;
@@ -105,6 +133,8 @@ function onDocumentKeyDown(event) {
     closeMenu({ shouldRestoreFocus: true });
   }
 }
+
+// Mausrad
 
 // Senkrechtes Scrollen bewegt das Board seitwärts, außer über einer Kartenliste,
 // die selbst scrollt, oder wenn die ganze Seite scrollt (schmale Fenster).
@@ -154,6 +184,7 @@ function settleOnColumn(direction) {
   if (!("onscrollend" in window)) wheelTimer = setTimeout(finishWheelSettling, 800);
 }
 
+/** Beendet das Einrasten und gibt das Scroll-Snapping wieder frei */
 function finishWheelSettling() {
   isWheelSettling = false;
   scrollerElement.style.scrollSnapType = "";
@@ -170,8 +201,9 @@ function fitColumns() {
   const availableWidth = scrollerElement.clientWidth - parseFloat(scrollerStyle.paddingLeft) - parseFloat(scrollerStyle.paddingRight);
   if (availableWidth <= 0) return;
   const columnGap = parseFloat(getComputedStyle(columnsElement).columnGap) || 0;
-  const wantedColumnCount = Math.max(1, (board?.columns.length ?? 0) + (isCreatingColumn ? 1 : 0));
-  const isAddColumnShown = !isCreatingColumn;
+  const shownColumnCount = isPriorityViewShown() ? cardPriorities.length : (board?.columns.length ?? 0);
+  const wantedColumnCount = Math.max(1, shownColumnCount + (isCreatingColumn ? 1 : 0));
+  const isAddColumnShown = !isCreatingColumn && !isPriorityViewShown();
   const roomForColumns = isAddColumnShown ? availableWidth - narrowAddColumnWidth - columnGap : availableWidth;
   const fittingCountBesideAddColumn = Math.max(1, Math.floor((roomForColumns + columnGap) / (minimumColumnWidth + columnGap)));
   let columnWidth;
@@ -188,6 +220,11 @@ function fitColumns() {
   rowElement.style.setProperty("--column-width", `${columnWidth}px`);
   rowElement.style.setProperty("--add-column-width", `${addColumnWidth}px`);
   addColumnElement?.classList.toggle("is-wide", columnsElement.hidden || addColumnWidth !== narrowAddColumnWidth);
+}
+
+/** Prüft, ob das Board nach Priorität geordnet ist, ohne Spalten und beim Anlegen einer Spalte gilt immer die Ansicht nach Bereich */
+function isPriorityViewShown() {
+  return boardView === "priority" && !isCreatingColumn && Boolean(board?.columns.length);
 }
 
 /** Baut alle Sortable-Instanzen ab */
@@ -263,7 +300,7 @@ function drawBoard({ focusSelector } = {}) {
   // Ohne Spalten steht nur der Zettel „+ Spalte“ da, dann so breit wie eine Spalte
   const isEmpty = !board.columns.length && !isCreatingColumn;
   columnsElement.hidden = isEmpty;
-  addColumnElement.hidden = isCreatingColumn;
+  addColumnElement.hidden = isCreatingColumn || isPriorityViewShown();
   addColumnElement.querySelector("span").textContent = isEmpty ? "Spalte anlegen" : "Spalte";
   if (isEmpty) {
     columnsElement.replaceChildren();
@@ -272,10 +309,24 @@ function drawBoard({ focusSelector } = {}) {
     return;
   }
 
-  columnsElement.replaceChildren(...board.columns.map(createColumnElement), ...(isCreatingColumn ? [createNewColumnElement()] : []));
-  fitColumns();
-  const animationMilliseconds = prefersReducedMotion() ? 0 : 160;
+  if (isPriorityViewShown()) {
+    columnsElement.replaceChildren(...groupCardsByPriority(board.columns).map(createPriorityGroupElement));
+    fitColumns();
+    makePriorityGroupsSortable();
+  } else {
+    columnsElement.replaceChildren(...board.columns.map(createColumnElement), ...(isCreatingColumn ? [createNewColumnElement()] : []));
+    fitColumns();
+    makeColumnsSortable();
+  }
 
+  for (const cardBody of columnsElement.querySelectorAll(".board-card-body")) {
+    if (cardBody.scrollHeight > cardBody.clientHeight + 1) cardBody.classList.add("is-clipped");
+  }
+  if (focusSelector) focusElement(focusSelector);
+}
+
+function makeColumnsSortable() {
+  const animationMilliseconds = prefersReducedMotion() ? 0 : 160;
   sortables.push(
     Sortable.create(columnsElement, {
       draggable: ".column",
@@ -324,15 +375,80 @@ function drawBoard({ focusSelector } = {}) {
       }),
     );
   }
+}
 
-  for (const cardBody of columnsElement.querySelectorAll(".board-card-body")) {
-    if (cardBody.scrollHeight > cardBody.clientHeight + 1) cardBody.classList.add("is-clipped");
+function makePriorityGroupsSortable() {
+  const animationMilliseconds = prefersReducedMotion() ? 0 : 160;
+  for (const cardList of columnsElement.querySelectorAll(".card-list")) {
+    sortables.push(
+      Sortable.create(cardList, {
+        group: "priorities",
+        sort: false,
+        draggable: ".board-card",
+        emptyInsertThreshold: 96,
+        animation: animationMilliseconds,
+        delay: 120,
+        delayOnTouchOnly: true,
+        ghostClass: "is-ghost",
+        chosenClass: "is-chosen",
+        dragClass: "is-dragging",
+        onEnd: (event) => {
+          lastDragEndTime = Date.now();
+          const movedCard = findCard(Number(event.item.dataset.cardId));
+          const priority = event.to.dataset.priority;
+          if (!movedCard || event.from === event.to || getCardPriority(movedCard) === priority) return;
+          Object.assign(movedCard, { color: priority, updated_at: new Date().toISOString() });
+          setTimeout(() => drawBoard(), 0);
+          changePriorityOnServer(movedCard.id, priority);
+        },
+      }),
+    );
   }
-  if (focusSelector) focusElement(focusSelector);
+}
+
+function createPriorityGroupElement({ priority, entries }) {
+  const titleId = `priority-title-${priority.value}`;
+  const addButtonKey = `add-${priority.value}`;
+  return createElement(
+    "section",
+    { class: "column", "aria-labelledby": titleId },
+    createElement(
+      "header",
+      { class: "column-head" },
+      createElement("span", { class: "color-swatch priority-mark", "data-color": priority.value, "aria-hidden": "true" }),
+      createElement("h2", { class: "column-title", id: titleId }, priority.label),
+      createCardCount(entries.length),
+    ),
+    createElement(
+      "div",
+      { class: "card-list", "data-priority": priority.value },
+      entries.map(({ card, column }) => createCardElement(card, column)),
+    ),
+    createElement(
+      "button",
+      {
+        class: "add-card",
+        type: "button",
+        "data-focus-key": addButtonKey,
+        "aria-label": `Karte mit Priorität „${priority.label}“ hinzufügen`,
+        onclick: () => openCardEditor(null, board.columns[0], priority.value),
+      },
+      createIcon("plus", 16),
+      "Karte",
+    ),
+  );
+}
+
+function createCardCount(cardCount) {
+  return createElement(
+    "span",
+    { class: "column-count mono" },
+    createElement("span", { "aria-hidden": "true" }, String(cardCount)),
+    createElement("span", { class: "visually-hidden" }, formatCount(cardCount, "Karte", "Karten")),
+  );
 }
 
 function createColumnElement(column, columnIndex) {
-  const cardCount = column.cards.length;
   const titleId = `column-title-${column.id}`;
   return createElement(
     "section",
@@ -341,12 +457,7 @@ function createColumnElement(column, columnIndex) {
       "header",
       { class: "column-head" },
       createElement("h2", { class: "column-title", id: titleId }, column.title),
-      createElement(
-        "span",
-        { class: "column-count mono" },
-        createElement("span", { "aria-hidden": "true" }, String(cardCount)),
-        createElement("span", { class: "visually-hidden" }, formatCount(cardCount, "Karte", "Karten")),
-      ),
+      createCardCount(column.cards.length),
       createElement(
         "button",
         // Nur für die Maus: per Tastatur verschiebt das Menü (nach links/rechts)
@@ -400,7 +511,7 @@ function createCardElement(card, column) {
     "article",
     {
       class: "board-card",
-      "data-color": getCardColor(card),
+      "data-color": getCardPriority(card),
       tabindex: "0",
       "data-card-id": String(card.id),
       "data-focus-key": `card-${card.id}`,
@@ -420,13 +531,13 @@ function createCardElement(card, column) {
     },
     hasTitle ? createElement("h3", { class: "board-card-title", id: titleId }, card.title) : null,
     card.body.trim() ? createElement("div", { class: "board-card-body markdown" }, renderMarkdown(card.body)) : null,
-    createElement("p", { class: "board-card-meta muted" }, createElement("time", { datetime: card.updated_at ?? "" }, card.updated_at ? formatRelativeTime(card.updated_at) : "")),
+    createElement(
+      "p",
+      { class: "board-card-meta muted" },
+      createElement("span", { class: "board-card-label" }, isPriorityViewShown() ? column.title : getPriorityLabel(getCardPriority(card))),
+      card.updated_at ? [" · ", createElement("time", { datetime: card.updated_at }, formatRelativeTime(card.updated_at))] : null,
+    ),
   );
-}
-
-/** Gibt die Farbe der Karte zurück, unbekannte Werte als „default“ */
-function getCardColor(card) {
-  return cardColorValues.has(card?.color) ? card.color : "default";
 }
 
 function createNewColumnElement() {
@@ -476,10 +587,10 @@ function createNewColumnElement() {
   );
 }
 
-/** Beendet das Anlegen neuer Spalten und fokussiert „+ Spalte“ */
+/** Beendet das Anlegen neuer Spalten und fokussiert „+ Spalte“, in der Ansicht nach Priorität das erste „+ Karte“ */
 function closeNewColumn() {
   isCreatingColumn = false;
-  drawBoard({ focusSelector: '[data-focus-key="new-column"]' });
+  drawBoard({ focusSelector: isPriorityViewShown() ? ".add-card" : '[data-focus-key="new-column"]' });
 }
 
 /** Fokussiert das Element zu [selector], auch „+ Spalte“ neben der Spaltenliste */
@@ -494,6 +605,38 @@ async function moveCardOnServer(cardId, columnId, targetIndex) {
   );
 }
 
+function changePriorityOnServer(cardId, priority) {
+  const changeNumber = (latestPriorityChangeByCardId.get(cardId) ?? 0) + 1;
+  latestPriorityChangeByCardId.set(cardId, changeNumber);
+  const sendChange = () => sendPriorityChange(cardId, priority, changeNumber);
+  const previousChange = queuedPriorityChangeByCardId.get(cardId) ?? Promise.resolve();
+  queuedPriorityChangeByCardId.set(cardId, previousChange.then(sendChange, sendChange));
+}
+
+async function sendPriorityChange(cardId, priority, changeNumber) {
+  let savedCard = null;
+  const wasSaved = await attempt(async () => {
+    savedCard = await request(`/api/board/cards/${cardId}`, { method: "PATCH", body: { color: priority } });
+  }, "Priorität nicht geändert.");
+  if (!wasSaved) return false;
+  if (latestPriorityChangeByCardId.get(cardId) === changeNumber) correctShownPriority(cardId, priority, savedCard);
+  if (statusElement?.classList.contains("board-status-error")) {
+    await reloadBoard();
+  } else {
+    notify(`Priorität „${getPriorityLabel(priority)}“ gesetzt.`);
+  }
+  return true;
+}
+
+function correctShownPriority(cardId, priority, savedCard) {
+  const shownCard = board ? findCard(cardId) : null;
+  if (!shownCard || getCardPriority(shownCard) === priority) return;
+  const hasNewerState = Date.parse(shownCard.updated_at) > Date.parse(savedCard?.updated_at);
+  if (hasNewerState) return;
+  Object.assign(shownCard, { color: priority, updated_at: savedCard?.updated_at ?? shownCard.updated_at });
+  drawBoard();
+}
+
 /** Verschiebt die Spalte auf dem Server an die Stelle [targetIndex] */
 async function moveColumnOnServer(columnId, targetIndex) {
   await attempt(() => request(`/api/board/columns/${columnId}/move`, { method: "POST", body: { index: targetIndex } }), "Verschieben fehlgeschlagen.");
@@ -501,7 +644,12 @@ async function moveColumnOnServer(columnId, targetIndex) {
 
 /** Sucht die Spalte mit [columnId] im geladenen Board */
 function findColumn(columnId) {
-  return board.columns.find((column) => column.id === columnId);
+  return board?.columns.find((column) => column.id === columnId);
+}
+
+/** Sucht die Karte mit [cardId] in allen Spalten des geladenen Boards */
+function findCard(cardId) {
+  return board.columns.flatMap((column) => column.cards).find((card) => card.id === cardId);
 }
 
 // Spaltenmenü
@@ -629,8 +777,9 @@ function closeMenu({ shouldRestoreFocus = false } = {}) {
 
 // Karteneditor
 
-function openCardEditor(initialCard, initialColumn) {
+function openCardEditor(initialCard, initialColumn, initialPriority = getCardPriority(initialCard)) {
   const isNew = initialCard == null;
+  const addButtonKey = `add-${isPriorityViewShown() ? initialPriority : initialColumn.id}`;
   const titleInput = createElement("input", {
     id: "card-title",
     type: "text",
@@ -652,9 +801,8 @@ function openCardEditor(initialCard, initialColumn) {
     { id: "card-column", class: "input" },
     board.columns.map((optionColumn) => createElement("option", { value: String(optionColumn.id), selected: optionColumn === initialColumn }, optionColumn.title)),
   );
-  const initialColor = getCardColor(initialCard);
-  const colorPicker = createColorPicker(initialColor);
-  const readSelectedColor = () => colorPicker.querySelector(".color-input:checked")?.value ?? "default";
+  const priorityPicker = createPriorityPicker(initialPriority);
+  const readSelectedPriority = () => priorityPicker.querySelector(".color-input:checked")?.value ?? defaultPriority;
   const previewElement = createElement("div", { class: "card-preview markdown", id: "card-preview", role: "tabpanel", "aria-labelledby": "tab-preview", hidden: true });
   const errorElement = createElement("p", { class: "form-error", role: "alert" });
   const characterCounter = createElement("span", { class: "muted mono field-counter", "aria-live": "off" });
@@ -666,13 +814,13 @@ function openCardEditor(initialCard, initialColumn) {
 
   const tabList = createTextTabList(bodyInput, previewElement);
 
-  const originalValues = { title: initialCard?.title ?? "", body: initialCard?.body ?? "", color: initialColor, columnId: initialColumn.id };
+  const originalValues = { title: initialCard?.title ?? "", body: initialCard?.body ?? "", color: initialPriority, columnId: initialColumn.id };
   let savedCard = initialCard;
   let isMoving = false;
   const hasUnsavedChanges = () =>
     titleInput.value !== originalValues.title ||
     bodyInput.value !== originalValues.body ||
-    readSelectedColor() !== originalValues.color ||
+    readSelectedPriority() !== originalValues.color ||
     Number(columnSelect.value) !== originalValues.columnId;
 
   const saveButton = createElement(
@@ -693,14 +841,15 @@ function openCardEditor(initialCard, initialColumn) {
       const shouldDiscard = await showConfirmDialog({ title: "Änderungen verwerfen?", confirmLabel: "Verwerfen" });
       if (!shouldDiscard) return;
     }
-    closeEditor(isNew ? `add-${initialColumn.id}` : `card-${initialCard.id}`);
+    closeEditor(isNew ? addButtonKey : `card-${initialCard.id}`);
   };
 
   const saveCard = async () => {
+    if (saveButton.disabled) return;
     const title = titleInput.value.trim();
     const body = bodyInput.value.replace(/\s+$/, "");
-    const color = readSelectedColor();
-    const targetColumn = findColumn(Number(columnSelect.value)) ?? initialColumn;
+    const color = readSelectedPriority();
+    const targetColumnId = Number(columnSelect.value);
     if (!title && !body.trim()) {
       errorElement.textContent = "Titel oder Text eingeben.";
       titleInput.focus();
@@ -709,6 +858,8 @@ function openCardEditor(initialCard, initialColumn) {
     errorElement.textContent = "";
     saveButton.disabled = true;
     try {
+      const wasPrioritySaved = await queuedPriorityChangeByCardId.get(savedCard?.id)?.catch(() => false);
+      const targetColumn = findColumn(targetColumnId) ?? { id: targetColumnId, cards: [] };
       if (isNew) {
         const createdCard = await request("/api/board/cards", { method: "POST", body: { column_id: targetColumn.id, title, body, color } });
         targetColumn.cards.push(createdCard);
@@ -720,12 +871,12 @@ function openCardEditor(initialCard, initialColumn) {
       // Karten immer über die ID suchen: Nach einem Teilfehler (PATCH ok,
       // Verschieben nicht) ist das alte Objekt schon ersetzt
       const findHolderColumn = () => board?.columns.find((boardColumn) => boardColumn.cards.some((boardCard) => boardCard.id === savedCard.id)) ?? null;
-      if (title !== savedCard.title || body !== savedCard.body || color !== getCardColor(savedCard)) {
+      if (title !== savedCard.title || body !== savedCard.body || color !== getCardPriority(savedCard) || wasPrioritySaved === false) {
         const updatedCard = await request(`/api/board/cards/${savedCard.id}`, { method: "PATCH", body: { title, body, color } });
         savedCard = { ...savedCard, ...updatedCard };
         const holderColumn = findHolderColumn();
         if (holderColumn) holderColumn.cards = holderColumn.cards.map((existingCard) => (existingCard.id === savedCard.id ? savedCard : existingCard));
-        Object.assign(originalValues, { title: savedCard.title, body: savedCard.body, color: getCardColor(savedCard) });
+        Object.assign(originalValues, { title: savedCard.title, body: savedCard.body, color: getCardPriority(savedCard) });
       }
       const currentColumn = findHolderColumn() ?? initialColumn;
       if (targetColumn.id !== currentColumn.id) {
@@ -767,7 +918,7 @@ function openCardEditor(initialCard, initialColumn) {
             if (!isConfirmed) return;
             initialColumn.cards = initialColumn.cards.filter((otherCard) => otherCard.id !== initialCard.id);
             closeEditor();
-            drawBoard({ focusSelector: `[data-focus-key="add-${initialColumn.id}"]` });
+            drawBoard({ focusSelector: `[data-focus-key="${addButtonKey}"]` });
             const wasDeleted = await attempt(() => request(`/api/board/cards/${initialCard.id}`, { method: "DELETE" }), "Löschen fehlgeschlagen.");
             if (wasDeleted) notify("Karte gelöscht.");
           },
@@ -798,7 +949,7 @@ function openCardEditor(initialCard, initialColumn) {
     ),
     createElement("label", { for: "card-title" }, "Titel"),
     titleInput,
-    colorPicker,
+    priorityPicker,
     createElement("div", { class: "field-row" }, createElement("label", { for: "card-body" }, "Text"), tabList),
     bodyInput,
     previewElement,
@@ -822,21 +973,21 @@ function openCardEditor(initialCard, initialColumn) {
   (isNew ? bodyInput : titleInput).focus();
 }
 
-function createColorPicker(initialColor) {
+function createPriorityPicker(initialPriority) {
   return createElement(
     "fieldset",
     { class: "color-picker" },
-    createElement("legend", {}, "Farbe"),
+    createElement("legend", {}, "Priorität"),
     createElement(
       "div",
       { class: "color-options" },
-      cardColors.map((color) =>
+      cardPriorities.map((priority) =>
         createElement(
           "label",
-          { class: "color-option", title: color.label },
-          createElement("input", { type: "radio", name: "card-color", value: color.value, checked: color.value === initialColor, class: "color-input" }),
-          createElement("span", { class: "color-swatch", "data-color": color.value, "aria-hidden": "true" }),
-          createElement("span", { class: "visually-hidden" }, color.label),
+          { class: "color-option", title: priority.colorName },
+          createElement("input", { type: "radio", name: "card-color", value: priority.value, checked: priority.value === initialPriority, class: "color-input" }),
+          createElement("span", { class: "color-swatch", "data-color": priority.value, "aria-hidden": "true" }),
+          createElement("span", {}, priority.label),
         ),
       ),
     ),

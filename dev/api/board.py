@@ -23,7 +23,7 @@ from zoneinfo import ZoneInfo
 
 # Pakete
 from fastapi import APIRouter, Depends, Path as PathParameter, Response
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
 # Eigene Dateien
 from config import settings
@@ -42,9 +42,20 @@ router = APIRouter()  # Routen des Boards, eingebunden in main.py
 SessionRequired = Annotated[Session, Depends(require_session_and_extend)]  # Pflicht-Session, verlängert bei jedem Aufruf
 
 # Eingabeprüfung
-# Farben der Zettel. Die Website kennt genau diese Werte.
-CARD_COLORS = ("default", "red", "orange", "yellow", "green", "blue", "purple")  # Erlaubte Kartenfarben
-CardColor = Literal["default", "red", "orange", "yellow", "green", "blue", "purple"]  # Typ einer Kartenfarbe
+# Die Farbe eines Zettels ist seine Priorität, von Rot (höchste) bis Blau. Die alten
+# Farben kann noch ein Tab schicken, der seit vor der Umwandlung offen ist.
+DEFAULT_CARD_COLOR = "blue"  # Priorität neuer Karten
+LEGACY_CARD_COLORS = ("default", "purple")  # Frühere Farben ohne Priorität, werden zu Blau
+
+
+def convert_legacy_color(color: str) -> str:
+    """Macht aus einer früheren Farbe ohne Priorität die Standardpriorität"""
+    return DEFAULT_CARD_COLOR if color in LEGACY_CARD_COLORS else color
+
+
+CardColor = Annotated[  # Typ einer Kartenfarbe, frühere Farben kommen als Blau an
+    Literal["red", "orange", "yellow", "green", "blue", "default", "purple"], AfterValidator(convert_legacy_color)
+]
 
 # NUL würde SQLite außerdem beim Zählen der Länge abschneiden.
 TEXT_PATTERN = r"^[^\x00-\x08\x0b\x0c\x0e-\x1f\x7f]*$"  # Text ohne Steuerzeichen außer Tab, Zeilenumbruch und Wagenrücklauf
@@ -64,7 +75,7 @@ BUSY_TIMEOUT_MILLISECONDS = 5000  # Wartezeit einer Verbindung auf eine gesperrt
 # autoincrement: Eine gelöschte ID wird nie neu vergeben. Sonst träfe ein Tab
 # mit altem Stand nach dem Löschen der höchsten ID eine neue, fremde Karte.
 SCHEMA_STEPS = [  # SQL je Schema-Stand
-    f"""
+    """
     create table board_column (
         id integer primary key autoincrement,
         title text not null check (length(title) between 1 and 200),
@@ -77,7 +88,7 @@ SCHEMA_STEPS = [  # SQL je Schema-Stand
         column_id integer not null references board_column (id) on delete cascade,
         title text not null default '' check (length(title) <= 200),
         body text not null default '' check (length(body) <= 20000),
-        color text not null default 'default' check (color in ({", ".join(f"'{color}'" for color in CARD_COLORS)})),
+        color text not null default 'default' check (color in ('default', 'red', 'orange', 'yellow', 'green', 'blue', 'purple')),
         position integer not null,
         created_at text not null,
         updated_at text not null
@@ -105,11 +116,16 @@ SCHEMA_STEPS = [  # SQL je Schema-Stand
         primary key (target, measured_at)
     ) without rowid;
     """,
+    """
+    update board_card set color = 'blue' where color in ('default', 'purple');
+    """,
 ]
 SCHEMA_VERSION = len(SCHEMA_STEPS)  # Schema-Stand, den dieser Code kennt
+COLOR_CONVERSION_VERSION = 4  # Schema-Stand, der die früheren Farben umwandelt, davor entsteht eine eigene Sicherung
 
 database_lock = threading.Lock()  # Lock für jeden Zugriff auf die Board-Datei
 is_schema_ready = False  # Merker, ob ensure_schema schon durchgelaufen ist
+color_conversion_backup_path: Path | None = None  # In diesem Prozess geschriebene Sicherung vor der Umwandlung der Farben
 
 # Einstellungen der Sicherung
 BACKUP_FOLDER_NAME = "backups"  # Name des Sicherungsordners im Datenordner
@@ -141,15 +157,15 @@ class CardCreateRequest(BaseModel):
     column_id: RowId  # Spalte der neuen Karte
     title: str = Field(default="", max_length=200, pattern=TEXT_PATTERN)  # Titel der Karte
     body: str = Field(default="", max_length=20000, pattern=TEXT_PATTERN)  # Text der Karte
-    color: CardColor = "default"  # Farbe der Karte
+    color: CardColor = DEFAULT_CARD_COLOR  # Farbe der Karte
 
 
 class CardUpdateRequest(BaseModel):
-    """Titel und Text sind Pflicht, die Farbe nicht: Ohne color bleibt sie, wie sie ist"""
+    """Jedes Feld ist freiwillig: Was fehlt, bleibt, wie es ist"""
 
     model_config = ConfigDict(strict=True, extra="forbid")  # Strenge Typen, keine unbekannten Felder
-    title: str = Field(max_length=200, pattern=TEXT_PATTERN)  # Neuer Titel der Karte
-    body: str = Field(max_length=20000, pattern=TEXT_PATTERN)  # Neuer Text der Karte
+    title: str | None = Field(default=None, max_length=200, pattern=TEXT_PATTERN)  # Neuer Titel der Karte, bei None unverändert
+    body: str | None = Field(default=None, max_length=20000, pattern=TEXT_PATTERN)  # Neuer Text der Karte, bei None unverändert
     color: CardColor | None = None  # Neue Farbe der Karte, bei None unverändert
 
 
@@ -231,6 +247,7 @@ def ensure_schema() -> None:
     """Legt Ordner und Datei an und bringt das Schema auf SCHEMA_VERSION, nur unter dem Lock aufrufen
 
     Jeder fehlende Schritt aus SCHEMA_STEPS läuft in einer eigenen Transaktion und setzt danach user_version.
+    Vor der Umwandlung der Farben wird eine vorhandene Datei gesichert, ohne diese Sicherung läuft kein Schritt.
     Ist die Datei neuer als dieser Code (z. B. nach dem Zurückspielen eines älteren Images), wird nichts geschrieben.
     """
     global is_schema_ready
@@ -245,6 +262,8 @@ def ensure_schema() -> None:
         if stored_version > SCHEMA_VERSION:
             logger.error("Board-Datei hat Schema %d, dieser Code kennt nur %d. Nichts geschrieben.", stored_version, SCHEMA_VERSION)
             raise SchemaTooNew(f"Schema {stored_version} > {SCHEMA_VERSION}")
+        if 0 < stored_version < COLOR_CONVERSION_VERSION:
+            back_up_before_color_conversion(connection)
         for step_version, schema_step in enumerate(SCHEMA_STEPS[stored_version:], start=stored_version + 1):
             connection.execute("begin immediate")
             try:
@@ -261,6 +280,43 @@ def ensure_schema() -> None:
     finally:
         connection.close()
     is_schema_ready = True
+
+
+def back_up_before_color_conversion(source_connection: sqlite3.Connection) -> None:
+    global color_conversion_backup_path
+    if color_conversion_backup_path is not None and color_conversion_backup_path.exists():
+        return
+    backup_folder = get_backup_folder()
+    backup_folder.mkdir(parents=True, exist_ok=True)
+    backup_path = backup_folder / f"before-schema-{COLOR_CONVERSION_VERSION}-{get_berlin_now():%Y-%m-%d-%H%M%S}.sqlite3"
+    write_backup(source_connection, backup_path)
+    color_conversion_backup_path = backup_path
+    logger.info("Board vor der Umwandlung der Farben gesichert: %s", backup_path.name)
+
+
+def write_backup(source_connection: sqlite3.Connection, backup_path: Path) -> None:
+    partial_backup_path = backup_path.with_name(f"{backup_path.name}.part")
+    # Ein Rest eines abgebrochenen Versuchs würde backup() blockieren
+    partial_backup_path.unlink(missing_ok=True)
+    try:
+        with contextlib.closing(sqlite3.connect(partial_backup_path)) as destination_connection:
+            source_connection.backup(destination_connection)
+            # Die Sicherung als einzelne Datei ohne -wal/-shm, auch wenn sie später geöffnet wird
+            destination_connection.execute("pragma journal_mode = delete")
+        partial_backup_path.replace(backup_path)
+    finally:
+        partial_backup_path.unlink(missing_ok=True)
+        partial_backup_path.with_name(f"{partial_backup_path.name}-journal").unlink(missing_ok=True)
+
+
+def get_backup_folder() -> Path:
+    """Gibt den Sicherungsordner im Datenordner zurück"""
+    return get_data_folder() / BACKUP_FOLDER_NAME
+
+
+def get_berlin_now() -> datetime:
+    """Gibt die aktuelle Zeit in Berlin zurück"""
+    return datetime.now(ZoneInfo("Europe/Berlin"))
 
 
 def connect() -> sqlite3.Connection:
@@ -404,9 +460,9 @@ async def patch_card(card_id: CardIdPath, card_request: CardUpdateRequest, sessi
         # updated_at ändert sich deshalb nur, wenn Titel, Text oder Farbe neu sind.
         connection.execute(
             "update board_card set "
-            "updated_at = case when title is not ? or body is not ? or color is not coalesce(?, color) "
-            "then ? else updated_at end, "
-            "title = ?, body = ?, color = coalesce(?, color) "
+            "updated_at = case when title is not coalesce(?, title) or body is not coalesce(?, body) "
+            "or color is not coalesce(?, color) then ? else updated_at end, "
+            "title = coalesce(?, title), body = coalesce(?, body), color = coalesce(?, color) "
             "where id = ?",
             (
                 card_request.title,
@@ -512,34 +568,24 @@ def back_up_once() -> Path | None:
     Über die Backup-API von SQLite, also auch bei laufenden Zugriffen in sich stimmig.
     Danach bleiben nur die neuesten BACKUPS_TO_KEEP Sicherungen liegen.
     """
-    backup_folder = get_data_folder() / BACKUP_FOLDER_NAME
-    today = datetime.now(ZoneInfo("Europe/Berlin")).date().isoformat()
-    todays_backup_path = backup_folder / f"board-{today}.sqlite3"
+    backup_folder = get_backup_folder()
+    todays_backup_path = backup_folder / f"board-{get_berlin_now():%Y-%m-%d}.sqlite3"
     created_backup_path = None
     with database_lock:
         ensure_schema()
         backup_folder.mkdir(parents=True, exist_ok=True)
         if not todays_backup_path.exists():
-            partial_backup_path = backup_folder / f"{todays_backup_path.name}.part"
-            # Ein Rest eines abgebrochenen Versuchs würde backup() blockieren
-            partial_backup_path.unlink(missing_ok=True)
             source_connection = connect()
             try:
-                destination_connection = sqlite3.connect(partial_backup_path)
-                try:
-                    source_connection.backup(destination_connection)
-                    # Die Sicherung als einzelne Datei ohne -wal/-shm, auch wenn sie später geöffnet wird
-                    destination_connection.execute("pragma journal_mode = delete")
-                finally:
-                    destination_connection.close()
+                write_backup(source_connection, todays_backup_path)
             finally:
                 source_connection.close()
-            partial_backup_path.replace(todays_backup_path)
             created_backup_path = todays_backup_path
         # .part-Reste früherer Tage, z. B. nach einem Absturz zwischen Sichern und Umbenennen
-        for leftover_path in backup_folder.glob("board-*.sqlite3.part"):
-            if leftover_path.name != f"{todays_backup_path.name}.part":
-                leftover_path.unlink(missing_ok=True)
+        for leftover_pattern in ("board-*.sqlite3.part", "before-schema-*.sqlite3.part"):
+            for leftover_path in backup_folder.glob(leftover_pattern):
+                if leftover_path.name != f"{todays_backup_path.name}.part":
+                    leftover_path.unlink(missing_ok=True)
     # Die Namen enthalten das Datum, alphabetisch ist also auch zeitlich sortiert
     for old_backup_path in sorted(backup_folder.glob("board-*.sqlite3"))[:-BACKUPS_TO_KEEP]:
         old_backup_path.unlink(missing_ok=True)

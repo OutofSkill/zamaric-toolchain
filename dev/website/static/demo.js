@@ -17,7 +17,7 @@ const board = { // Board im Speicher dieses Tabs
       title: "Player",
       cards: [
         { id: 11, title: "Sprung zum Buchstaben ohne Pause", body: "Beim Wechsel des Buchstabens kurz pausieren **bleibt**, aber der Slider soll nicht zurückspringen.", color: "yellow", updated_at: formatIso(loadTime - 2 * hour) },
-        { id: 12, title: "Tempo-Regler", body: "- 50 % bis 120 %\n- in 5er-Schritten\n- Einzähler mit anpassen", color: "default", updated_at: formatIso(loadTime - 3 * day) },
+        { id: 12, title: "Tempo-Regler", body: "- 50 % bis 120 %\n- in 5er-Schritten\n- Einzähler mit anpassen", color: "blue", updated_at: formatIso(loadTime - 3 * day) },
         { id: 13, title: "", body: "Lautstärke-Listener auf iOS nochmal prüfen, siehe `_startPlayer()`.", color: "red", updated_at: formatIso(loadTime - 9 * day) },
       ],
     },
@@ -26,14 +26,14 @@ const board = { // Board im Speicher dieses Tabs
       title: "Noten-Screen",
       cards: [
         { id: 21, title: "Vorladen nach Instrument", body: "Noten der gewählten Stimme schon beim Öffnen der Bibliothek in den Zwischenspeicher legen.", color: "blue", updated_at: formatIso(loadTime - 26 * hour) },
-        { id: 22, title: "Querformat", body: "Banner verdeckt oben 16 px. Ist das okay?", color: "default", updated_at: formatIso(loadTime - 5 * day) },
+        { id: 22, title: "Querformat", body: "Banner verdeckt oben 16 px. Ist das okay?", color: "blue", updated_at: formatIso(loadTime - 5 * day) },
       ],
     },
     {
       id: 3,
       title: "Backend",
       cards: [
-        { id: 31, title: "Andere Benachrichtigung statt ntfy", body: "Ideen sammeln. [ntfy-Doku](https://docs.ntfy.sh/)", color: "purple", updated_at: formatIso(loadTime - 7 * day) },
+        { id: 31, title: "Andere Benachrichtigung statt ntfy", body: "Ideen sammeln. [ntfy-Doku](https://docs.ntfy.sh/)", color: "blue", updated_at: formatIso(loadTime - 7 * day) },
         { id: 32, title: "Instrumentenliste aufräumen", body: "Doppelte Einträge mit unterschiedlicher Stimmung zusammenführen.", color: "green", updated_at: formatIso(loadTime - 12 * day) },
       ],
     },
@@ -41,7 +41,7 @@ const board = { // Board im Speicher dieses Tabs
     { id: 5, title: "Entscheidungen", cards: [] },
   ],
 };
-const cardColors = ["default", "red", "orange", "yellow", "green", "blue", "purple"]; // Erlaubte Kartenfarben
+const cardColors = ["red", "orange", "yellow", "green", "blue"]; // Erlaubte Kartenfarben
 const commitSubjectsAndBodies = [ // Betreff und Text der Beispiel-Commits
   ["feat: basic sheet_music caching sheets that have already been opened", "Noten werden nach dem ersten Öffnen im Zwischenspeicher abgelegt, LRU bis 50 MB."],
   ["docs: updated README", ""],
@@ -341,7 +341,7 @@ function answerBoardRequest(method, pathSegments, requestBody) {
         id: nextBoardId++,
         title: checkText(requestBody.title ?? "", 0, 200),
         body: checkText(requestBody.body ?? "", 0, 20000),
-        color: checkColor(requestBody.color ?? "default"),
+        color: checkColor(requestBody.color ?? "blue"),
         updated_at: formatIso(Date.now()),
       };
       targetColumn.cards.push(newCard);
@@ -856,7 +856,7 @@ function buildOverviewResponse() {
         weeks: recentWeeks,
       },
     },
-    releases: { data: { next: pendingReleases[0] ?? null, more: Math.max(0, pendingReleases.length - 1) } },
+    releases: { data: { pending: pendingReleases } },
     storage: { data: { buckets: storageBuckets, total_bytes: storageBuckets.reduce((totalBytes, bucket) => totalBytes + bucket.total_bytes, 0) } },
     notifications: { data: { latest: buildNotificationsResponse().notifications.slice(0, 3) } },
   };
