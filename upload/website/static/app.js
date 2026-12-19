@@ -1852,7 +1852,6 @@ function buildPendingReleasesCard() {
       createElement("h2", {}, "Warteliste", pendingReleases.length > 0 ? createElement("span", { class: "count" }, String(pendingReleases.length)) : null),
     ),
     state.isReferenceStale ? buildStaleReferenceNote() : null,
-    isReleaseDelayActive() ? null : createElement("p", { class: "muted" }, "Neue Uploads werden gerade sofort freigegeben. Hier steht nur, was einen späteren Termin hat."),
     pendingReleases.length > 0
       ? buildPendingReleasesTable(pendingReleases)
       : state.isReferenceStale
