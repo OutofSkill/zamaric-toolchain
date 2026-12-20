@@ -41,6 +41,8 @@ zamaric-toolchain/
 ├── upload/                   Upload-Tool (Website, Container, siehe unten)
 ├── dev/                      Entwicklerseite (Website, Container, siehe unten)
 ├── vscode-inline/            VS-Code-Erweiterung: Fragen zu markiertem Code an Claude Code im Terminal (siehe README dort)
+├── claude-hooks/             Hook-Skripte für Claude Code; nach jeder Änderung von Hand nach ~/.claude/hooks kopieren,
+│                             eingetragen in .claude/settings.local.json des App-Repos
 └── shared/                   gemeinsamer Code: Python für Login, Sessions, Fehler, Prüfsummen, Dateiinhalt, MP3-Bitraten, MP3-Umwandlung sowie
                               content_rules.js (Inhaltsregeln für Upload-Tool und Entwicklerseite),
                               eingebunden über additional_contexts in den docker-compose-Dateien
