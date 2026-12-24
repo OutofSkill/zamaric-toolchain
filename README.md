@@ -23,7 +23,7 @@ Verwandte Repos:
 
 - Vielleicht _ in Dateinamen durch / ersetzen? Vielleicht aber auch App Seitig umsetzen
 - Upload-Tool alle paar Monate aktualisieren: Versionen in `upload/api/Dockerfile` (Python), `upload/website/Dockerfile` (nginx), `upload/api/requirements.txt` und beim NetBird-Image in `upload/docker-compose.yml` anheben, dann auf dem Pi im Ordner `upload` `docker compose up -d --build`
-- ffmpeg in `upload/api` und `dev/api` kommt per `apt-get` aus dem Debian des Python-Images, seine Version hängt also am Image. Nach jedem Image-Wechsel im Container `ffmpeg -version` prüfen und eine Umwandlung im Log ansehen (Fall `lame` mit Δ 0 ms)
+- ffmpeg in `upload/api` kommt per `apt-get` aus dem Debian des Python-Images, seine Version hängt also am Image. Nach jedem Image-Wechsel im Container `ffmpeg -version` prüfen und eine Umwandlung im Log ansehen (Fall `lame` mit Δ 0 ms)
 - MP3-Umwandlung auf dem Pi messen: Fall `lame` mit N = 1152·k + 1 hörbaren Samples ((576 + N) mod 1152 = 577). Verdacht: LAME schreibt dann ein anderes End-Padding, die Prüfung der Gapless-Angaben endet mit `output_mismatch`, geschätzt bei rund 4 % der Dateien mit LAME-Tag
 
 ### Tests
@@ -127,7 +127,7 @@ upload/
 | `sha256_backfill.py` | `backfill_sha256`: Prüfsumme einer Datei nachtragen, `filter_missing_sha256`, Bucket je Tabelle |
 | `file_cleanup.py` | `remove_unused_files`: Dateiliste aus R2, `unused_files(files)` wählt die unbenutzten, der Worker löscht sie und prüft dabei selbst noch einmal. Auch als Hintergrund-Variante, die nur loggt |
 
-`shared/tests/` testet `mp3_bitrate_scan.py` mit künstlich gebauten Frames (CBR, VBR mit und ohne Kopf, Info/VBRI, alle vier Side-Info-Längen, Tags vorn und hinten, Müll vor dem ersten Frame und mitten in der Datei, Frames anderer Version oder Abtastrate in der Mitte, leere und kaputte Dateien, LAME-Tag bei allen Xing-Flags) und `mp3_conversion.py` (Gapless-Fälle, ffmpeg-Argumente, Abweichungsmessung und Versatzprüfung, Wahl der lautesten Fenster, iTunSMPB aus Hand-gebauten ID3-Bytes, ganze Umwandlung samt Fehlerfällen, Zeitgrenze und Abbruch). Statt ffmpeg läuft dort `fake_ffmpeg.py`: Es schreibt beim Kodieren 320-kbit/s-Frames, die ihre Frame-Nummer tragen, legt die Roh-Samples in `<datei>.raw` daneben ab und hängt wie LAME beim Leeren seines Puffers einen Frame mehr ans Ende. Beim Dekodieren gibt es nur die Roh-Samples der Frames aus, die noch in der Datei stehen (ohne `+skip_manual` gekürzt um Delay und Padding aus dem LAME-Tag, wie ffmpeg). `test_mp3_conversion_batch.py` prüft die Fehlerzähler von `dev/api/mp3_conversion_batch.py` (Abbruch nach 5 Download- bzw. Upload-Fehlern in Folge, getrennt gezählt, 404 zählt nicht), `test_upload.py` das Ersetzen der hochgeladenen Datei in `upload/api/upload.py` (volle Platte beim Kopieren, umgewandelte Datei im Speicher und auf der Platte) und die Sperre für VBR-MP3, die sich nicht umwandeln lassen (`422`/`503` mit allen gescheiterten Dateien, ohne Upload und ohne DB-Aufruf), dazu die Freigabe in der Antwort auf einen neuen Song. Beide laden ihr Modul mit Ersatz für httpx, Supabase, Sessions und Storage. `test_web.py` prüft die Fehlerantwort von `shared/web.py` mit Zusatzfeldern (Ersatz für `config` und Sessions), `test_storage.py` die Übersetzung der Worker-Antworten in `shared/storage.py` (Text bei `413`/`422`, sonst die festen Codes). `test_pending_releases.py` prüft Warteliste und Schalter der Wartezeit in `upload/api/reference.py` und `dev/api/overview.py`, `test_board.py` die Prioritäten in `dev/api/board.py` gegen echte SQLite-Dateien (Umwandlung der früheren Farben samt Sicherung, alte Werte aus offenen Tabs, Teiländerungen). Braucht Python mit `mutagen` und `fastapi` (bringt `starlette` und `pydantic` mit), kein ffmpeg, und landet nicht im Image (die Dockerfiles kopieren nur die `*.py` direkt in `shared/` und im Tool-Ordner). Im Repo-Ordner:
+`shared/tests/` testet `mp3_bitrate_scan.py` mit künstlich gebauten Frames (CBR, VBR mit und ohne Kopf, Info/VBRI, alle vier Side-Info-Längen, Tags vorn und hinten, Müll vor dem ersten Frame und mitten in der Datei, Frames anderer Version oder Abtastrate in der Mitte, leere und kaputte Dateien, LAME-Tag bei allen Xing-Flags) und `mp3_conversion.py` (Gapless-Fälle, ffmpeg-Argumente, Abweichungsmessung und Versatzprüfung, Wahl der lautesten Fenster, iTunSMPB aus Hand-gebauten ID3-Bytes, ganze Umwandlung samt Fehlerfällen, Zeitgrenze und Abbruch). Statt ffmpeg läuft dort `fake_ffmpeg.py`: Es schreibt beim Kodieren 320-kbit/s-Frames, die ihre Frame-Nummer tragen, legt die Roh-Samples in `<datei>.raw` daneben ab und hängt wie LAME beim Leeren seines Puffers einen Frame mehr ans Ende. Beim Dekodieren gibt es nur die Roh-Samples der Frames aus, die noch in der Datei stehen (ohne `+skip_manual` gekürzt um Delay und Padding aus dem LAME-Tag, wie ffmpeg). `test_upload.py` prüft das Ersetzen der hochgeladenen Datei in `upload/api/upload.py` (volle Platte beim Kopieren, umgewandelte Datei im Speicher und auf der Platte) und die Sperre für VBR-MP3, die sich nicht umwandeln lassen (`422`/`503` mit allen gescheiterten Dateien, ohne Upload und ohne DB-Aufruf), dazu die Freigabe in der Antwort auf einen neuen Song. Es lädt sein Modul mit Ersatz für httpx, Supabase, Sessions und Storage. `test_web.py` prüft die Fehlerantwort von `shared/web.py` mit Zusatzfeldern (Ersatz für `config` und Sessions), `test_storage.py` die Übersetzung der Worker-Antworten in `shared/storage.py` (Text bei `413`/`422`, sonst die festen Codes). `test_pending_releases.py` prüft Warteliste und Schalter der Wartezeit in `upload/api/reference.py` und `dev/api/overview.py`, `test_board.py` die Prioritäten in `dev/api/board.py` gegen echte SQLite-Dateien (Umwandlung der früheren Farben samt Sicherung, alte Werte aus offenen Tabs, Teiländerungen). Braucht Python mit `mutagen` und `fastapi` (bringt `starlette` und `pydantic` mit), kein ffmpeg, und landet nicht im Image (die Dockerfiles kopieren nur die `*.py` direkt in `shared/` und im Tool-Ordner). Im Repo-Ordner:
 
 ```bash
 python3 -m unittest discover -s shared/tests -t shared
@@ -665,7 +665,7 @@ Container 2: api                (Python)
   /api/file-checks              Dateiprüfungen: jede Datei einmal aus R2 lesen, Ergebnis in SQLite
   /api/hidden-findings          ausgeblendete Funde → SQLite (gleiche Datei wie das Board)
   /api/checksums                fehlende Prüfsummen nachtragen (aus dem Upload-Tool hierher umgezogen)
-  /api/mp3-conversion           VBR-MP3 mit ffmpeg in CBR 320 umwandeln, neue Datei → R2, Pfad → apply_audio_conversion
+  /api/mp3-conversion/originals aufbewahrte Originale der MP3-Umwandlung (Umwandeln und Zurücknehmen nur im SQL-Editor)
   /api/git/*, /api/readme       git log/show/ls-tree auf dem eingehängten .git
   /api/ci                       GitHub REST (Actions), nur lesender Token
   /api/latency                  jede Minute /auth/v1/health und /health/storage des Workers, ohne Anmeldung
@@ -673,7 +673,7 @@ Container 2: api                (Python)
   ├── Supabase (Token des Admins, RLS gilt)
   ├── /repo.git (schreibgeschützt eingehängt: nur das .git des App-Repos zamaric auf dem Pi)
   ├── /data (Volume board-data: Board, ausgeblendete Funde, Ergebnisse der Dateiprüfungen, Messungen der Antwortzeit und tägliche Sicherungen)
-  ├── Storage-Worker → R2 (Dateiliste, Dateien lesen, umgewandelte hochladen und löschen)
+  ├── Storage-Worker → R2 (Dateiliste, Dateien lesen und löschen)
   └── api.github.com
 ```
 
@@ -693,13 +693,13 @@ dev/
 │   ├── database.py               Integrität, Inhalt (/api/content), Dateien, Prüfsummen nachtragen, Speicher, Freigaben, Cron, Nachrichten
 │   ├── file_checks.py            /api/file-checks: Prüfsumme, MP3 und PDF in einem Durchgang, Ergebnisse in SQLite
 │   ├── hidden_findings.py        /api/hidden-findings: ausgeblendete Funde in SQLite
-│   ├── mp3_conversion_batch.py   /api/mp3-conversion: alle VBR-MP3 in CBR 320 umwandeln, Originale, Zurücknehmen
+│   ├── mp3_conversion_originals.py  /api/mp3-conversion/originals: aufbewahrte Originale der MP3-Umwandlung
 │   │                             (nicht mp3_conversion.py: shared/ liegt im Container flach daneben)
 │   ├── repo.py                   Commits, Statistik, README (git), CI (GitHub)
 │   ├── monitor.py                Antwortzeit: Hintergrund-Messung und /api/latency
 │   ├── overview.py               /api/overview, sammelt die Kennzahlen der anderen Module
 │   ├── requirements.txt          u. a. tzdata (Wochen nach deutscher Zeit, python:slim hat keine Zeitzonen), mutagen (MP3-Länge)
-│   └── Dockerfile                mit git und ffmpeg, kopiert shared/*.py dazu
+│   └── Dockerfile                mit git, kopiert shared/*.py dazu
 ├── website/                      Container 1 (nginx)
 │   ├── static/
 │   │   ├── index.html
@@ -762,7 +762,7 @@ Fest in `config.py`: `git_dir` = `/repo.git`, `github_repository` = `OutofSkill/
 ### Starten
 
 Einmalig:
-1. Migrationen `20261106120000_dev_site`, `20261106180000_integrity_tuning` und `20261214120000_audio_conversion` im SQL-Editor ausführen (siehe README von `zamaric-database` → „Migrationen“). Ohne die letzte scheitern die MP3-Umwandlung und `GET /api/songs/{id}` im Upload-Tool. Das Upload-Tool braucht außerdem `20261219120000_release_delay_switch`.
+1. Migrationen `20261106120000_dev_site`, `20261106180000_integrity_tuning` und `20261214120000_audio_conversion` im SQL-Editor ausführen (siehe README von `zamaric-database` → „Migrationen“). Ohne die letzte scheitern die Anzeige der aufbewahrten Originale und `GET /api/songs/{id}` im Upload-Tool. Das Upload-Tool braucht außerdem `20261219120000_release_delay_switch`.
 2. Im NetBird-Dashboard einen Setup-Key erzeugen und die Zugriffsregel anlegen (siehe oben).
 3. Optional den GitHub-Token anlegen.
 
@@ -928,10 +928,7 @@ Für alle gilt die Tabelle unter [Upload-Tool → Endpunkte](#endpunkte) (`401`,
 | `POST` | `/api/files/cleanup` | `{ removed }` | `401 unauthorized` / `403 forbidden` / `502 storage_failed` / `database_failed` |
 | `GET` | `/api/checksums` | `{ running, total, done, failed }`, verlängert die Session nicht | |
 | `POST` | `/api/checksums` | `202`, wie `GET`. Läuft schon ein Durchgang, kommt dessen Stand | |
-| `GET` | `/api/mp3-conversion` | `{ running, total, done, converted, skipped, failed, finished_at, aborted, failures: [{ table_name, row_id, song_name, reason }] }` (höchstens 200 Fehler), verlängert die Session nicht | |
-| `POST` | `/api/mp3-conversion` | `202`, wie `GET`. Läuft schon ein Durchgang, kommt dessen Stand | |
 | `GET` | `/api/mp3-conversion/originals` | `{ count, bytes, deletable_from }`: aufbewahrte Originale der letzten 14 Tage, die noch in R2 liegen, `deletable_from` = 14 Tage nach der ältesten Umwandlung (ohne Original `null`) | `401`, `403`, `502` |
-| `POST` | `/api/mp3-conversion/revert` | `{ reverted }`, Ergebnis von `revert_audio_conversions()` | `409 conversion_running`, `403`, `502 database_failed` |
 | `GET` | `/api/storage` | `{ buckets: [storage_usage(files)], largest: [largest_files(files, 20)] }` | `502` |
 | `GET` | `/api/releases` | `{ pending: [pending_releases()] }` | `502` |
 | `GET` | `/api/cron` | `{ runs: [cron_runs(50)] }` | `502` |
@@ -954,7 +951,7 @@ Für alle gilt die Tabelle unter [Upload-Tool → Endpunkte](#endpunkte) (`401`,
 
 ### MP3-Umwandlung
 
-In VBR-MP3 springen iOS und Android nur ungefähr an eine Stelle, die Buchstaben-Einsätze nach dem Einzähler landen daneben. Deshalb wandeln Entwicklerseite (alle vorhandenen Dateien) und Upload-Tool (jede neue Datei) VBR-MP3 von Playbacks und Einzählern mit ffmpeg in CBR 320 um. Die App lädt eine Datei neu, sobald sich ihr `path` ändert, sie braucht dafür nichts Eigenes.
+In VBR-MP3 springen iOS und Android nur ungefähr an eine Stelle, die Buchstaben-Einsätze nach dem Einzähler landen daneben. Deshalb wandelt das Upload-Tool jede neue VBR-MP3 von Playbacks und Einzählern mit ffmpeg in CBR 320 um. Die vorhandenen Dateien hat ein Durchgang der Entwicklerseite umgewandelt, der inzwischen stillgelegt ist (siehe unten). Die App lädt eine Datei neu, sobald sich ihr `path` ändert, sie braucht dafür nichts Eigenes.
 
 **Je Datei** (`shared/mp3_conversion.py`):
 
@@ -964,7 +961,7 @@ In VBR-MP3 springen iOS und Android nur ungefähr an eine Stelle, die Buchstaben
    - `itunes`: kein LAME-Tag mit Delay/Padding, aber `iTunSMPB`. Die neue Datei bekommt keinen Info-Kopf, aber `iTunSMPB` mit derselben Sample-Zahl und Padding = Frames · 1152 − Priming − Sample-Zahl der neuen Datei, auch wenn das Padding des Originals nicht dazu passt. Bei Priming ab 576 bleiben Priming und Roh-Zeitachse gleich. Bei Priming P unter 576 (Apple-Encoder: P = 528, das erste hörbare Roh-Sample P + 529 = 1057 liegt vor LAMEs festen 1105) verschiebt sich die Roh-Zeitachse um 576 − P Samples nach hinten, die neue Datei bekommt Priming 576. Player, die `iTunSMPB` auswerten (AVPlayer, ExoPlayer), spielen dann von Anfang an dieselben Samples zur selben Zeit. Nach einem Sprung oder bei einem Ausschnitt mit Start ≠ 0 rechnet media3 auf Android kein Priming ein; dort liegt die Musik 576 − P Samples später als im Original (1,09 ms bei P = 528 und 44,1 kHz).
    - `none`: keins von beiden. Alles bleibt, wie es dekodiert. Hängt LAME beim Leeren seines Puffers mehr Frames an, als das Original hat, schneidet Python die überzähligen am Ende ab (CBR ohne Kopf, das Bit-Reservoir zeigt nur nach vorn). Hat sie weniger → `frame_count_mismatch`.
    - Widersprechen sich die Angaben, ist das Delay nicht 576 oder ist die Kennung unbekannt → `gapless_unsupported`.
-3. ffmpeg dekodiert ohne Gapless-Kürzung (`-flags2 +skip_manual`), Python schneidet die ersten 1105 Samples (576 Encoder- + 529 Decoder-Delay, bei `itunes` mit Priming unter 576 nur bis zum ersten hörbaren Sample P + 529) und im Fall `lame`/`itunes` das Ende ab und gibt den Rest an einen zweiten ffmpeg, der mit `libmp3lame -b:a 320k -threads 1` kodiert, ohne Tags der Quelle (`-map_metadata -1`). Beide laufen unter `nice -n 10`, zusammen höchstens 300 s (`ffmpeg_timeout`), sonst `ffmpeg_failed` mit dem Ende des Logs. Ein Abbruch von außen (`cancel_event`, die Entwicklerseite setzt es beim Beenden des Containers) beendet beide sofort.
+3. ffmpeg dekodiert ohne Gapless-Kürzung (`-flags2 +skip_manual`), Python schneidet die ersten 1105 Samples (576 Encoder- + 529 Decoder-Delay, bei `itunes` mit Priming unter 576 nur bis zum ersten hörbaren Sample P + 529) und im Fall `lame`/`itunes` das Ende ab und gibt den Rest an einen zweiten ffmpeg, der mit `libmp3lame -b:a 320k -threads 1` kodiert, ohne Tags der Quelle (`-map_metadata -1`). Beide laufen unter `nice -n 10`, zusammen höchstens 300 s (`ffmpeg_timeout`), sonst `ffmpeg_failed` mit dem Ende des Logs. Ein Abbruch von außen (`cancel_event`) beendet beide sofort.
 4. Prüfen:
    - Was bei `none` vor Sample 1105 abgeschnitten wird, muss still sein (höchstens −60 dBFS), sonst `leading_audio_cut`. Bei `lame` und `itunes` wird nichts Hörbares abgeschnitten.
    - nur Frames mit 320 kbit/s, gleiche Abtastrate und Kanäle (`output_mismatch`)
@@ -972,16 +969,9 @@ In VBR-MP3 springen iOS und Android nur ungefähr an eine Stelle, die Buchstaben
    - die drei lautesten Fenster des Originals (8192 Samples, Raster ohne Überlappung, lauteste nach Energie; passen weniger hinein, alle) dekodiert gegen die neue Datei, bei verschobener Roh-Zeitachse an der um 576 − P Samples späteren Stelle: Der Abstand Signal zu Abweichung bei Versatz 0 muss mindestens 10 dB sein und größer als bei ±1, 48, 529, 576 und 1105 Samples daneben (`offset_mismatch`, auch bei einer ganz stillen Datei). Passt kein Fenster hinein → `too_short`
    - neue Länge (`mutagen`) höchstens 100 ms neben `duration_ms` (`length_mismatch`), kein Buchstabe dahinter (`rehearsal_mark_beyond_end`). Hat das Original keinen Xing- oder VBRI-Kopf, hat `mutagen` seine Länge in der DB nur geschätzt; dann zählt statt `duration_ms` die Länge aus den Frames, und die DB bekommt mit der neuen Datei die richtige Länge.
 
-**Entwicklerseite** (`mp3_conversion_batch.py`, Knopf in der Zeile `mp3_variable_bitrate`): alle Zeilen von `count_in` und `playback` mit Datei, sichtbare und wartende. Zeilen, deren `path` schon als `converted_path` in `audio_conversion` steht, zählen sofort als übersprungen. Je Datei:
+**Entwicklerseite:** Der Durchgang über alle vorhandenen Dateien und „Zurücknehmen“ sind stillgelegt. Beide gingen an der Freigabe vorbei, `apply_audio_conversion()` ist deshalb über die API für niemanden mehr aufrufbar und das Zurücknehmen liegt als `private.revert_audio_conversions()` nur noch im SQL-Editor (Migration `20261223120000_audio_conversion_lockdown`, README von `zamaric-backend` → „Umwandlung in CBR 320“). Auf dem Pi liegt dafür weiterhin kein Supabase-Secret. `mp3_conversion_originals.py` liefert nur noch `GET /api/mp3-conversion/originals`.
 
-1. Ohne Prüfsumme → `sha256_missing`. Datei streamen, dabei hashen; weicht die Prüfsumme ab → `sha256_mismatch`.
-2. Umwandeln wie oben. CBR → übersprungen.
-3. Neue Datei als `<uuid>.mp3` mit Prüfsumme hochladen. Läge R2 danach über 9,5 GB, bricht der Durchgang mit `storage_limit` ab.
-4. `apply_audio_conversion` setzt `path`, `sha256` und `duration_ms` der Zeile, wenn `path` und `sha256` noch die gelesenen sind (sonst `conflict` → übersprungen), und schreibt die Zeile in `audio_conversion`. Die Datei ist sofort live, ohne Freigabe um 4 Uhr und ohne ntfy.
-
-Zwei Dateien laufen gleichzeitig. Jede Datei verlängert die Session; endet sie trotzdem (Logout), bricht der Durchgang ab (`session_ended`). Weitere Abbrüche wie bei den Dateiprüfungen: `unauthorized`, `forbidden`, `database_failed`, 5 fehlgeschlagene Downloads oder 5 fehlgeschlagene Uploads in Folge (`storage_failed`; zwei getrennte Zähler, der für Downloads geht nur durch einen erfolgreichen Download auf 0, der für Uploads nur durch einen erfolgreichen Upload; fehlende Dateien zählen nicht), `cancelled` (stoppt auch das laufende ffmpeg), `unexpected`. Log: je Datei „MP3 umgewandelt: <Tabelle> <ID>, <Fall>, Δ <ms> ms, <dB> dB“, „MP3 übersprungen: …“ oder „MP3 nicht umgewandelt: … (<Grund>)“, am Ende eine Zeile mit allen Zahlen.
-
-**Originale** bleiben in R2, solange `audio_conversion` sie jünger als 14 Tage und 1 Stunde und nicht zurückgenommen führt (`file_is_unused` schützt sie, die Stunde ist Puffer zum Fenster von „Zurücknehmen“). Danach löscht sie das normale Aufräumen. „Zurücknehmen“ ruft `revert_audio_conversions()` und setzt alle Zeilen aus den letzten 14 Tagen wieder auf ihr Original, die noch auf die umgewandelte Datei zeigen (gesucht über den Pfad, also auch nach einer Freigabe, die die Datei von einer wartenden Zeile in die ersetzte kopiert hat) und hinter deren Original-Länge kein Buchstabe liegt. Ein neuer Durchgang wandelt sie danach wieder um.
+**Originale** bleiben in R2, solange `audio_conversion` sie jünger als 14 Tage und 1 Stunde führt, auch nach dem Zurücknehmen (`file_is_unused` schützt sie, die Stunde ist Puffer zum 14-Tage-Fenster des Zurücknehmens). Danach löscht sie das normale Aufräumen. Zurücknehmen im SQL-Editor mit `select private.revert_audio_conversions();` (alle offenen Umwandlungen der letzten 14 Tage) oder mit einer Liste von IDs aus `audio_conversion`. Es stellt nur die umgewandelte Zeile selbst zurück (`row_id`, nach einer Freigabe die ersetzte Zeile über `replaces_id`), neueste Umwandlung zuerst.
 
 **Upload-Tool:** Schritt 5a in [POST /api/upload](#post-apiupload). Lässt sich eine VBR-MP3 nicht umwandeln, versucht es noch die übrigen und lehnt dann die ganze Anfrage mit allen gescheiterten Dateien ab (`422 unconvertible_mp3` bzw. `503 conversion_failed`), nichts wird gespeichert. Die Originale gehen dort nie nach R2, `record_audio_conversions` merkt sich nur die Prüfsumme des Originals für `GET /api/songs/{id}`. Zurücknehmen gibt es dafür nicht.
 
@@ -1069,7 +1059,7 @@ Navigation über den Hash (`#overview` als Start, `#board`, `#repo`, `#database`
     | `mp3_variable_bitrate` | error / warning | error: `scan_mp3_bitrates` findet keine Layer-III-Frames. warning: Frames mit mehr als einer Bitrate (VBR/ABR), Detail mit mittlerer Bitrate, Spanne und „ohne Xing-Kopf“. In VBR-Dateien springen iOS und Android nur ungefähr an eine Stelle, die Buchstaben-Einsätze nach dem Einzähler landen daneben |
     | `pdf_invalid` | error | PDF beginnt nicht mit `%PDF` oder hat kein `%%EOF` in den letzten 1024 Bytes |
 
-    In der Zeile `mp3_variable_bitrate` steht zusätzlich „In CBR 320 umwandeln“ (mit Rückfrage, Fortschritt wie beim Nachtragen, siehe [MP3-Umwandlung](#mp3-umwandlung)). Darunter nach dem Durchgang „n Dateien bleiben VBR“ zum Aufklappen (Song, Datei, Grund) und, solange es welche gibt, „Originale aufbewahrt: n (Größe), gelöscht ab <Datum>“ mit „Zurücknehmen“ (mit Rückfrage, gesperrt während eines Durchgangs). Nach Umwandeln und Zurücknehmen läuft `mp3_variable_bitrate` neu, nach dem Umwandeln laden auch Unbenutzte Dateien und Speicher neu.
+    In der Zeile `mp3_variable_bitrate` steht darunter, solange es welche gibt, „Originale aufbewahrt: n (Größe), gelöscht ab <Datum>“ mit dem Hinweis „Zurücknehmen nur im SQL-Editor (Backend-README)“ (siehe [MP3-Umwandlung](#mp3-umwandlung)).
   - **Unbenutzte Dateien** (`unused_files(files)`, ersetzte Dateien erst 24 Stunden nach dem Ersetzen), Knopf „Löschen“ mit Rückfrage, danach laden Dateien und Speicher neu und die DB-Regeln laufen erneut. Fehlende Dateien stehen nur in den DB-Regeln (`file_missing`).
   - **Speicher** je Bucket mit den 20 größten Dateien, **Wartende Freigaben**, **Cron-Läufe** (rechts neben den drei anderen, so viele Läufe wie in die Höhe passen, ältere aufklappbar; Meldung nur bei Fehlschlag).
 - **Nachrichten:** Verlauf aus `notification_feed()`, ein Panel pro Tag, eine Zeile pro Nachricht, mit Suche und Zustellstatus aus `status_code`.

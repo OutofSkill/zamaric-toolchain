@@ -16,7 +16,7 @@ import database
 import file_checks
 import hidden_findings
 import monitor
-import mp3_conversion_batch
+import mp3_conversion_originals
 import overview
 import repo
 from web import create_app
@@ -46,5 +46,5 @@ app.include_router(file_checks.router)
 app.include_router(hidden_findings.router)
 app.include_router(repo.router)
 app.include_router(monitor.router)
-app.include_router(mp3_conversion_batch.router)
+app.include_router(mp3_conversion_originals.router)
 app.include_router(overview.router)

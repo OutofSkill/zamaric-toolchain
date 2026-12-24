@@ -173,12 +173,7 @@ const fileCheckJob = { // Zustand des Dateiprüfungs-Laufs mit letzten Ergebniss
   },
 };
 const sha256Backfill = { running: false, total: 0, done: 0, failed: 0 }; // Fortschritt des Prüfsummen-Nachtrags
-const mp3Conversion = { running: false, total: 0, done: 0, converted: 0, skipped: 0, failed: 0, finished_at: null, aborted: null, failures: [] }; // Fortschritt der MP3-Umwandlung
-const mp3ConversionFailures = [ // Beispieldateien, die VBR bleiben
-  { table_name: "playback", row_id: 233, song_name: "Bolero Brass", reason: "gapless_unsupported" },
-  { table_name: "count_in", row_id: 41, song_name: "Polka Nr. 3", reason: "sample_rate_unsupported" },
-];
-const keptOriginals = { count: 0, bytes: 0, deletable_from: null }; // Aufbewahrte Originale nach der MP3-Umwandlung
+const keptOriginals = { count: 26, bytes: 26 * 7_400_000, deletable_from: formatIso(loadTime + 6 * day) }; // Aufbewahrte Originale nach der MP3-Umwandlung
 
 // Gemeinsam
 
@@ -274,18 +269,8 @@ export async function buildDemoResponse(path, fetchOptions = {}) {
     case "POST /checksums":
       if (!sha256Backfill.running) Object.assign(sha256Backfill, { running: true, total: 24, done: 0, failed: 0 });
       return { ...sha256Backfill };
-    case "GET /mp3-conversion":
-      advanceMp3Conversion();
-      return clone(mp3Conversion);
-    case "POST /mp3-conversion":
-      if (!mp3Conversion.running) {
-        Object.assign(mp3Conversion, { running: true, total: 30, done: 0, converted: 0, skipped: 0, failed: 0, finished_at: null, aborted: null, failures: [] });
-      }
-      return clone(mp3Conversion);
     case "GET /mp3-conversion/originals":
       return { ...keptOriginals };
-    case "POST /mp3-conversion/revert":
-      return revertMp3Conversion();
     case "GET /storage":
       return buildStorageResponse();
     case "GET /releases":
@@ -691,26 +676,6 @@ function advanceSha256Backfill() {
   sha256Backfill.done = Math.min(sha256Backfill.total, sha256Backfill.done + 2 + Math.floor(Math.random() * 3));
   if (sha256Backfill.done >= 9 && sha256Backfill.failed === 0) sha256Backfill.failed = 1;
   if (sha256Backfill.done >= sha256Backfill.total) sha256Backfill.running = false;
-}
-
-// MP3-Umwandlung
-
-function advanceMp3Conversion() {
-  if (!mp3Conversion.running) return;
-  mp3Conversion.done = Math.min(mp3Conversion.total, mp3Conversion.done + 2 + Math.floor(Math.random() * 3));
-  mp3Conversion.failed = mp3Conversion.done >= 12 ? mp3ConversionFailures.length : 0;
-  mp3Conversion.skipped = Math.min(4, Math.floor(mp3Conversion.done / 6));
-  mp3Conversion.converted = mp3Conversion.done - mp3Conversion.failed - mp3Conversion.skipped;
-  if (mp3Conversion.done < mp3Conversion.total) return;
-  Object.assign(mp3Conversion, { running: false, finished_at: formatIso(Date.now()), failures: clone(mp3ConversionFailures) });
-  Object.assign(keptOriginals, { count: mp3Conversion.converted, bytes: mp3Conversion.converted * 7_400_000, deletable_from: formatIso(Date.now() + 14 * day) });
-}
-
-function revertMp3Conversion() {
-  if (mp3Conversion.running) throw createDemoError("conversion_running", 409);
-  const revertedCount = keptOriginals.count;
-  Object.assign(keptOriginals, { count: 0, bytes: 0, deletable_from: null });
-  return { reverted: revertedCount };
 }
 
 // Speicher
